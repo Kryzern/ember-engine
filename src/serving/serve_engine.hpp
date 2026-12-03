@@ -163,8 +163,18 @@ class ServeEngine {
     uint32_t last_output() const { return last_output_; }
     bool has_output() const { return has_output_; }
 
-    // Longest-common-prefix length of `ids` against the fed stream.
+    // Longest-common-prefix length of `ids` against the fed stream (text-only; stops before any fed image).
     size_t stream_lcp(const std::vector<int32_t>& ids) const;
+
+    // Checks whether the current fed stream (including any committed image spans) is an exact
+    // prefix of the multimodal prompt `(ids, image_urls)`. Uses 64-bit FNV-1a hashes of image URLs
+    // (zero image decoding/CUDA work). On match, sets `out_prompt_idx` and `out_img_idx` to the
+    // start of the unfed suffix and returns true.
+    bool match_multimodal_prefix(const std::vector<int32_t>& ids,
+                                 const std::vector<std::string>& image_urls,
+                                 size_t& out_prompt_idx,
+                                 size_t& out_img_idx) const;
+    bool has_fed_images() const { return !fed_images_.empty(); }
 
     // Zero-VRAM host-RAM multi-checkpoint prefix ring (saves conv_state + SWA KV slots;
     // global KV slots are append-only and remain intact for rollback).
@@ -216,6 +226,12 @@ class ServeEngine {
     std::unique_ptr<ember::vision::Inkling2Vision> vision_;
     float* d_taps4_ = nullptr;
     std::vector<uint32_t> fed_;
+    struct FedImageSpan {
+        size_t start_pos = 0;
+        size_t n_tokens = 0;
+        uint64_t url_hash = 0;
+    };
+    std::vector<FedImageSpan> fed_images_;
     uint32_t last_output_ = 0;
     bool has_output_ = false;
 

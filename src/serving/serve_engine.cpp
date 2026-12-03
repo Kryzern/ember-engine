@@ -11,6 +11,17 @@
 
 namespace ember::serving {
 
+namespace {
+uint64_t fnv1a64(const std::string& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+} // namespace
+
 double now_ms() {
     using clock = std::chrono::steady_clock;
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
@@ -122,6 +133,7 @@ void ServeEngine::start() {
     }
 
     fed_.clear();
+    fed_images_.clear();
     last_output_ = 0;
     has_output_ = false;
     engine_construct_ms_ = now_ms() - t0;
@@ -145,6 +157,7 @@ void ServeEngine::reset() {
         engine_->adopt_external_position(0);
         if (prefill_engine_) prefill_engine_->set_position(0);
         fed_.clear();
+        fed_images_.clear();
         last_output_ = 0;
         has_output_ = false;
         ckpts_.clear();
@@ -366,6 +379,7 @@ std::vector<StepRecord> ServeEngine::prefill_multimodal(const std::vector<int32_
     // Split prompt into alternating text spans and encoded image embeddings
     struct Span {
         bool is_image = false;
+        uint64_t url_hash = 0;
         std::vector<int32_t> tokens;
         ember::vision::EncodedImage img;
     };
@@ -378,9 +392,11 @@ std::vector<StepRecord> ServeEngine::prefill_multimodal(const std::vector<int32_
                 Span sp; sp.is_image = false; sp.tokens = std::move(cur_toks); cur_toks.clear();
                 spans.push_back(std::move(sp));
             }
-            const std::vector<uint8_t> raw = ember::vision::Inkling2Vision::decode_image_url(image_urls[img_idx++]);
+            const std::string& url = image_urls[img_idx++];
+            const std::vector<uint8_t> raw = ember::vision::Inkling2Vision::decode_image_url(url);
             Span sp;
             sp.is_image = true;
+            sp.url_hash = fnv1a64(url);
             sp.img = vision_->encode_image_bytes(raw.data(), raw.size(), max_pixels,
                                                  prefill_engine_->scratch_arena(),
                                                  prefill_engine_->scratch_arena_bytes());
@@ -448,6 +464,11 @@ std::vector<StepRecord> ServeEngine::prefill_multimodal(const std::vector<int32_
                 all_out.push_back(rec);
                 fed_.push_back(static_cast<uint32_t>(placeholder_id));
             }
+            FedImageSpan fis;
+            fis.start_pos = static_cast<size_t>(pos);
+            fis.n_tokens = n;
+            fis.url_hash = sp.url_hash;
+            fed_images_.push_back(fis);
             pos += (int64_t)n;
             engine_->adopt_external_position(pos);
             last_output_ = br.seed_token;
@@ -737,10 +758,47 @@ GenerationResult ServeEngine::generate_greedy(uint32_t seed, int max_tokens,
 }
 
 size_t ServeEngine::stream_lcp(const std::vector<int32_t>& ids) const {
-    const size_t n = std::min(ids.size(), fed_.size());
+    const size_t limit = fed_images_.empty() ? fed_.size() : fed_images_[0].start_pos;
+    const size_t n = std::min(ids.size(), limit);
     size_t i = 0;
     while (i < n && ids[i] >= 0 && static_cast<uint32_t>(ids[i]) == fed_[i]) ++i;
     return i;
+}
+
+bool ServeEngine::match_multimodal_prefix(const std::vector<int32_t>& ids,
+                                          const std::vector<std::string>& image_urls,
+                                          size_t& out_prompt_idx,
+                                          size_t& out_img_idx) const {
+    if (fed_.empty() || !tokenizer_) return false;
+    int32_t ph = tokenizer_->token_id("<|unused_200054|>");
+    if (ph < 0) ph = 200054;
+
+    size_t fed_pos = 0;
+    size_t img_span_idx = 0;
+    size_t p_idx = 0;
+    size_t url_idx = 0;
+    while (fed_pos < fed_.size()) {
+        if (p_idx >= ids.size()) return false;
+        const bool fed_has_img = (img_span_idx < fed_images_.size() &&
+                                  fed_images_[img_span_idx].start_pos == fed_pos);
+        const bool prompt_has_img = (ids[p_idx] == ph && url_idx < image_urls.size());
+        if (fed_has_img != prompt_has_img) return false;
+        if (fed_has_img) {
+            if (fnv1a64(image_urls[url_idx]) != fed_images_[img_span_idx].url_hash) return false;
+            fed_pos += fed_images_[img_span_idx].n_tokens;
+            ++img_span_idx;
+            ++p_idx;
+            ++url_idx;
+        } else {
+            if (ids[p_idx] < 0 || static_cast<uint32_t>(ids[p_idx]) != fed_[fed_pos]) return false;
+            ++fed_pos;
+            ++p_idx;
+        }
+    }
+    if (img_span_idx != fed_images_.size()) return false;
+    out_prompt_idx = p_idx;
+    out_img_idx = url_idx;
+    return true;
 }
 
 void ServeEngine::save_prefix_checkpoint() {

@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <cinttypes>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -544,12 +545,135 @@ BudgetedChatRun generate_chat_budgeted(
     return out;
 }
 
+struct ToolCallTokenRewrite {
+    std::vector<int32_t> canonical;
+    std::vector<int32_t> raw;
+};
+
+void record_tool_call_rewrites(const ServeEngine& eng,
+                               const InklingMarkers& markers,
+                               size_t gen_start_pos,
+                               std::vector<ToolCallTokenRewrite>& rewrites) {
+    if (!eng.has_chat_template()) return;
+    const auto& st = eng.stream();
+    if (gen_start_pos >= st.size()) return;
+    const auto& tok = eng.tokenizer();
+
+    size_t i = gen_start_pos;
+    while (i < st.size()) {
+        if (static_cast<int32_t>(st[i]) != markers.call) {
+            ++i;
+            continue;
+        }
+        // Find enclosing markers.header before i and markers.end after i.
+        size_t hdr = i;
+        while (hdr > gen_start_pos && static_cast<int32_t>(st[hdr]) != markers.header) --hdr;
+        if (static_cast<int32_t>(st[hdr]) != markers.header) {
+            ++i;
+            continue;
+        }
+        size_t end = i + 1;
+        while (end < st.size() && static_cast<int32_t>(st[end]) != markers.end) ++end;
+        if (end >= st.size()) break;
+
+        std::string region;
+        for (size_t k = i + 1; k < end; ++k) {
+            const int32_t tid = static_cast<int32_t>(st[k]);
+            if (!tok.is_special(tid)) region += tok.token_bytes(tid);
+        }
+        std::string fn_name, args_json;
+        if (ember::text::parse_inkling_call(region, "", fn_name, args_json)) {
+            Value parsed_args;
+            ember::text::JsonError jerr;
+            if (ember::text::json_parse(args_json, parsed_args, jerr) && parsed_args.is_object()) {
+                Value fn = Value::make_object();
+                fn.set("name", Value::make_string(fn_name));
+                fn.set("arguments", std::move(parsed_args));
+                Value tc = Value::make_object();
+                tc.set("id", Value::make_string("c"));
+                tc.set("type", Value::make_string("function"));
+                tc.set("function", std::move(fn));
+                Value tcs = Value::make_array();
+                tcs.array.push_back(std::move(tc));
+                Value msg = Value::make_object();
+                msg.set("role", Value::make_string("assistant"));
+                msg.set("tool_calls", std::move(tcs));
+                Value msgs = Value::make_array();
+                msgs.array.push_back(std::move(msg));
+
+                ember::text::ChatRenderInput ci;
+                ci.messages = &msgs;
+                ci.add_generation_prompt = false;
+                try {
+                    const ember::text::PreparedPrompt prep = ember::text::render_chat(eng.chat_template(), ci);
+                    std::vector<int32_t> rendered;
+                    ember::text::EncodeOptions eopt;
+                    eopt.add_specials = false;
+                    for (const auto& seg : prep.segments()) {
+                        eopt.parse_special = !seg.is_input;
+                        const auto ids = tok.encode(seg.text, eopt);
+                        rendered.insert(rendered.end(), ids.begin(), ids.end());
+                    }
+                    // Extract the canonical <|message_model|>...<|end_message|> span containing markers.call
+                    auto call_it = std::find(rendered.begin(), rendered.end(), markers.call);
+                    if (call_it != rendered.end()) {
+                        auto h_it = call_it;
+                        while (h_it != rendered.begin() && *h_it != markers.header) --h_it;
+                        auto e_it = std::find(call_it + 1, rendered.end(), markers.end);
+                        if (*h_it == markers.header && e_it != rendered.end()) {
+                            std::vector<int32_t> canonical(h_it, e_it + 1);
+                            std::vector<int32_t> raw;
+                            raw.reserve(end - hdr + 1);
+                            for (size_t k = hdr; k <= end; ++k) raw.push_back(static_cast<int32_t>(st[k]));
+                            if (canonical != raw) {
+                                bool exists = false;
+                                for (auto& r : rewrites) {
+                                    if (r.canonical == canonical) {
+                                        r.raw = raw;
+                                        exists = true;
+                                        break;
+                                    }
+                                }
+                                if (!exists) {
+                                    if (rewrites.size() >= 64) rewrites.erase(rewrites.begin());
+                                    rewrites.push_back({std::move(canonical), std::move(raw)});
+                                }
+                            }
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        i = end + 1;
+    }
+}
+
+void apply_tool_call_rewrites(std::vector<int32_t>& prompt,
+                              const std::vector<ToolCallTokenRewrite>& rewrites) {
+    if (rewrites.empty() || prompt.empty()) return;
+    for (const auto& rw : rewrites) {
+        if (rw.canonical.empty() || rw.canonical.size() > prompt.size()) continue;
+        size_t pos = 0;
+        while (pos + rw.canonical.size() <= prompt.size()) {
+            auto it = std::search(prompt.begin() + static_cast<ptrdiff_t>(pos), prompt.end(),
+                                  rw.canonical.begin(), rw.canonical.end());
+            if (it == prompt.end()) break;
+            const size_t idx = static_cast<size_t>(it - prompt.begin());
+            prompt.erase(it, it + static_cast<ptrdiff_t>(rw.canonical.size()));
+            prompt.insert(prompt.begin() + static_cast<ptrdiff_t>(idx), rw.raw.begin(), rw.raw.end());
+            pos = idx + rw.raw.size();
+        }
+    }
+}
+
 int run_serve(ServeEngine& eng, uint16_t port, const std::string& bind, int global_thinking_budget) {
     eng.start();
     print_startup(eng);
     CompletionService service(eng);
     uint64_t chat_req_seq = 0;
     const InklingMarkers markers = InklingMarkers::resolve(eng.tokenizer());
+    std::vector<ToolCallTokenRewrite> tc_rewrites;
 
     HttpServer server(port, [&](const HttpRequest& req) -> HttpResponse {
         HttpResponse resp;
@@ -592,7 +716,8 @@ int run_serve(ServeEngine& eng, uint16_t port, const std::string& bind, int glob
                 resp.body = "{\"error\":{\"message\":\"" + std::string(se.what()) + "\",\"type\":\"invalid_request_error\"}}";
                 return resp;
             }
-            const std::vector<int32_t>& prompt = session->prompt_tokens();
+            std::vector<int32_t> prompt = session->prompt_tokens();
+            apply_tool_call_rewrites(prompt, tc_rewrites);
             if (prompt.empty()) {
                 resp.status = 400;
                 resp.body = "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}";
@@ -615,14 +740,36 @@ int run_serve(ServeEngine& eng, uint16_t port, const std::string& bind, int glob
 
             // Exact prefix reuse when the prompt extends the current fed stream; otherwise reset.
             struct PrefillInfo { uint32_t seed = 0; size_t prompt_toks = 0; size_t reused_toks = 0; double pf_ms = 0.0; };
-            auto prepare_and_prefill = [&eng, session, req_temp, req_min_p, req_seed, req_has_seed]() -> PrefillInfo {
+            auto prepare_and_prefill = [&eng, session, prompt, req_temp, req_min_p, req_seed, req_has_seed]() -> PrefillInfo {
                 PrefillInfo info;
-                const std::vector<int32_t>& p = session->prompt_tokens();
+                const std::vector<int32_t>& p = prompt;
                 info.prompt_toks = p.size();
                 const double t0 = now_ms();
                 if (!session->image_urls().empty()) {
+                    const auto& urls = session->image_urls();
+                    size_t suffix_p_idx = 0, suffix_img_idx = 0;
+                    if (eng.match_multimodal_prefix(p, urls, suffix_p_idx, suffix_img_idx)) {
+                        if (suffix_p_idx == p.size()) {
+                            if ((req_temp == 0.0f || req_has_seed) && eng.has_output()) {
+                                info.reused_toks = eng.stream().size();
+                                info.prompt_toks = info.reused_toks;
+                                info.seed = eng.last_output();
+                                info.pf_ms = now_ms() - t0;
+                                return info;
+                            }
+                        } else {
+                            info.reused_toks = eng.stream().size();
+                            std::vector<int32_t> suffix_ids(p.begin() + static_cast<ptrdiff_t>(suffix_p_idx), p.end());
+                            std::vector<std::string> suffix_urls(urls.begin() + static_cast<ptrdiff_t>(suffix_img_idx), urls.end());
+                            auto recs = eng.prefill_multimodal(suffix_ids, suffix_urls, req_temp, req_min_p, req_seed);
+                            info.prompt_toks = info.reused_toks + recs.size();
+                            info.seed = recs.back().next_token;
+                            info.pf_ms = now_ms() - t0;
+                            return info;
+                        }
+                    }
                     if (!eng.stream().empty()) eng.reset();
-                    auto recs = eng.prefill_multimodal(p, session->image_urls(), req_temp, req_min_p, req_seed);
+                    auto recs = eng.prefill_multimodal(p, urls, req_temp, req_min_p, req_seed);
                     info.prompt_toks = recs.size();
                     info.seed = recs.back().next_token;
                     info.pf_ms = now_ms() - t0;
@@ -711,10 +858,11 @@ int run_serve(ServeEngine& eng, uint16_t port, const std::string& bind, int glob
                 : global_thinking_budget;
             if (creq.stream) {
                 resp.content_type = "text/event-stream";
-                resp.stream_writer = [&eng, &markers, session, prepare_and_prefill, max_tok, thinking_budget, req_temp, req_min_p, req_seed](
+                resp.stream_writer = [&eng, &markers, &tc_rewrites, session, prepare_and_prefill, max_tok, thinking_budget, req_temp, req_min_p, req_seed](
                                          const std::function<bool(const std::string&)>& send_fn) {
                     try {
                         const PrefillInfo pf = prepare_and_prefill();
+                        const size_t gen_start_pos = eng.stream().size();
                         const size_t new_pf = pf.prompt_toks - pf.reused_toks;
                         const double pf_tps = pf.pf_ms > 0.0 ? (1000.0 * static_cast<double>(new_pf) / pf.pf_ms) : 0.0;
                         std::fprintf(stderr, "[chat] prefill %zu/%zu tok (reused %zu) in %.1f ms (%.1f tok/s) | temp=%.2f min_p=%.2f\n",
@@ -738,6 +886,9 @@ int run_serve(ServeEngine& eng, uint16_t port, const std::string& bind, int glob
                             }
                             send_fn(ember::serve::kSseDoneFrame);
                         }
+                        if (session->finish_reason() == ember::serve::FinishReason::ToolCalls) {
+                            record_tool_call_rewrites(eng, markers, gen_start_pos, tc_rewrites);
+                        }
                         const size_t ntok = static_cast<size_t>(brun.completion_tokens);
                         const double wall_tps = brun.wall_ms > 0.0 ? (1000.0 * static_cast<double>(ntok) / brun.wall_ms) : 0.0;
                         const double dev_tps = brun.device_ms > 0.0 ? (1000.0 * static_cast<double>(ntok) / brun.device_ms) : 0.0;
@@ -757,10 +908,14 @@ int run_serve(ServeEngine& eng, uint16_t port, const std::string& bind, int glob
 
             try {
                 const PrefillInfo pf = prepare_and_prefill();
+                const size_t gen_start_pos = eng.stream().size();
                 const auto emit_chunks = [](const std::vector<Value>&) -> bool { return true; };
                 const BudgetedChatRun brun = generate_chat_budgeted(
                     eng, *session, pf.seed, max_tok, thinking_budget, markers,
                     req_temp, req_min_p, req_seed, emit_chunks);
+                if (session->finish_reason() == ember::serve::FinishReason::ToolCalls) {
+                    record_tool_call_rewrites(eng, markers, gen_start_pos, tc_rewrites);
+                }
                 const size_t ntok = static_cast<size_t>(brun.completion_tokens);
                 const double wall_tps = brun.wall_ms > 0.0 ? (1000.0 * static_cast<double>(ntok) / brun.wall_ms) : 0.0;
                 const double dev_tps = brun.device_ms > 0.0 ? (1000.0 * static_cast<double>(ntok) / brun.device_ms) : 0.0;
