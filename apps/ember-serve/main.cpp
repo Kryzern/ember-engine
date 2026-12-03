@@ -473,6 +473,32 @@ struct BudgetedChatRun {
     double device_ms = 0.0;
 };
 
+// Detects exact periodic token repetition at the tail of `recent`.
+// Returns the cycle period `p` (> 0) if a true death-loop is detected, or 0 otherwise.
+size_t detect_token_loop(const std::vector<uint32_t>& recent) {
+    const size_t n = recent.size();
+    if (n < 32) return 0;
+    const size_t max_p = std::min<size_t>(128, n / 4);
+    for (size_t p = 1; p <= max_p; ++p) {
+        const size_t min_reps = (p == 1) ? 32 : (p <= 8 ? 12 : (p <= 32 ? 6 : 4));
+        const size_t need = p * min_reps;
+        if (n < need) continue;
+        // Fast pre-check on last element of each period before full scan
+        const uint32_t last = recent[n - 1];
+        if (recent[n - 1 - p] != last || recent[n - 1 - 2 * p] != last) continue;
+        bool match = true;
+        const size_t start = n - need;
+        for (size_t i = start + p; i < n; ++i) {
+            if (recent[i] != recent[i - p]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return p;
+    }
+    return 0;
+}
+
 BudgetedChatRun generate_chat_budgeted(
     ServeEngine& eng, ember::serve::ChatSession& session, uint32_t seed, int max_tokens,
     int thinking_budget, const InklingMarkers& markers,
@@ -480,11 +506,19 @@ BudgetedChatRun generate_chat_budgeted(
     const std::function<bool(const std::vector<Value>&)>& emit_chunks) {
     BudgetedChatRun out;
 
+    static const bool loop_guard_on = [] {
+        const char* v = std::getenv("EMBER_LOOP_GUARD");
+        return !v || std::atoi(v) != 0;
+    }();
+
     const std::vector<int32_t> force_ids = {markers.end, markers.header, markers.text};
     bool budget_armed = false;
     bool skipped_for_budget = false;
     bool injected = false;
+    size_t loop_broke_period = 0;
     uint32_t gen_seed = seed;
+    std::vector<uint32_t> recent_toks;
+    recent_toks.reserve(1024);
 
     while (!session.halted()) {
         const int remaining = max_tokens - session.completion_tokens();
@@ -510,6 +544,24 @@ BudgetedChatRun generate_chat_budgeted(
                     budget_armed = true;
                 }
             }
+            if (loop_guard_on && !session.halted() && !budget_armed) {
+                recent_toks.push_back(tok);
+                if (recent_toks.size() > 640) {
+                    recent_toks.erase(recent_toks.begin(), recent_toks.begin() + 128);
+                }
+                const size_t cyc = detect_token_loop(recent_toks);
+                if (cyc > 0) {
+                    if (!injected && session.in_thinking()) {
+                        loop_broke_period = cyc;
+                        budget_armed = true;
+                    } else {
+                        std::fprintf(stderr, "[chat] loop-guard: halted %zu-tok cycle at %d tok\n",
+                                     cyc, session.completion_tokens());
+                        std::fflush(stderr);
+                        return false;
+                    }
+                }
+            }
             return !session.halted();
         }, temperature, min_p, rng_seed);
         out.wall_ms += gen.wall_ms;
@@ -519,7 +571,12 @@ BudgetedChatRun generate_chat_budgeted(
         if (session.completion_tokens() + static_cast<int>(force_ids.size()) > max_tokens) break;
         if (eng.stream().size() + force_ids.size() > eng.options().max_context) break;
 
-        std::fprintf(stderr, "[chat] thinking budget hit at %d tok -> forcing answer\n", thinking_budget);
+        if (loop_broke_period > 0) {
+            std::fprintf(stderr, "[chat] loop-guard: broke %zu-tok thinking cycle at %d tok -> forcing answer\n",
+                         loop_broke_period, session.completion_tokens());
+        } else {
+            std::fprintf(stderr, "[chat] thinking budget hit at %d tok -> forcing answer\n", thinking_budget);
+        }
         std::fflush(stderr);
         const double inj0 = now_ms();
         std::vector<StepRecord> recs = eng.prefill(force_ids, temperature, min_p, rng_seed);
@@ -537,6 +594,8 @@ BudgetedChatRun generate_chat_budgeted(
         out.budget_hit = true;
         budget_armed = false;
         skipped_for_budget = false;
+        loop_broke_period = 0;
+        recent_toks.clear();
         if (!out.emit_ok || session.halted()) break;
         gen_seed = recs.back().next_token;
     }
