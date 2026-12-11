@@ -597,7 +597,7 @@ __global__ void q4_ple_dilated_conv_add_m_kernel(
     const float* __restrict__ gated_m,
     const float* __restrict__ normed_m,
     float* __restrict__       conv_state,
-    const half* __restrict__  conv_w)
+    const half* __restrict__  conv_w, const int* valid_rows = nullptr)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 8192) return;
@@ -609,7 +609,8 @@ __global__ void q4_ple_dilated_conv_add_m_kernel(
     float w0 = __half2float(w[0]), w1 = __half2float(w[1]);
     float w2 = __half2float(w[2]), w3 = __half2float(w[3]);
 
-    for (int m = 0; m < M; ++m) {
+    const int rows = valid_rows ? *valid_rows : M;
+    for (int m = 0; m < rows; ++m) {
         #pragma unroll
         for (int i = 0; i < 9; ++i) s[i] = s[i + 1];
         s[9] = normed_m[(size_t)m * 8192 + c];
@@ -628,7 +629,7 @@ void q4_gdn_step_m64_strided_kernel(
     const float* __restrict__ qkv_m, // [64, 8192]
     const float* __restrict__ g_log, // [64, 32]
     const float* __restrict__ beta,  // [64, 32]
-    float* __restrict__       y_m) { // [64, 32, 128]
+    float* __restrict__       y_m, const int* valid_rows = nullptr) { // [64, 32, 128]
     const int hv     = blockIdx.y;
     const int hk     = hv >> 1;
     const int dv_blk = blockIdx.x * 8;
@@ -643,8 +644,9 @@ void q4_gdn_step_m64_strided_kernel(
     float4 sr1 = *reinterpret_cast<const float4*>(s_row1);
     constexpr float inv_sqrt_dk = 0.08838834764831845f;
 
+    const int rows = valid_rows ? *valid_rows : 64;
     #pragma unroll 2
-    for (int m = 0; m < 64; ++m) {
+    for (int m = 0; m < rows; ++m) {
         const float* base_qkv = qkv_m + (size_t)m * 8192;
         float4 qv = *reinterpret_cast<const float4*>(base_qkv + hk * 128 + dk0);
         float4 kv = *reinterpret_cast<const float4*>(base_qkv + 2048 + hk * 128 + dk0);
@@ -711,11 +713,10 @@ __global__ void q4_router_topk_dedup_m64_kernel(
     const int warp = threadIdx.x >> 5; // 0..31
     const int lane = threadIdx.x & 31;
     __shared__ int32_t s_ids[512];
-    __shared__ int32_t s_ueid[kMaxMoeChunks];
-    __shared__ int32_t s_ucnt[kMaxMoeChunks];
-    __shared__ int32_t s_uflat[kMaxMoeChunks * 8];
-    __shared__ int32_t s_last[256];
-    __shared__ int32_t s_nu;
+    __shared__ unsigned int members[2][256];
+    __shared__ int offsets[256], totals[8];
+    const int tid = threadIdx.x;
+    if (tid < 512) members[tid >> 8][tid & 255] = 0;
 
     for (int pass = 0; pass < 2; ++pass) {
         const int m = pass * 32 + warp;
@@ -763,35 +764,40 @@ __global__ void q4_router_topk_dedup_m64_kernel(
             }
         }
     }
-    if (threadIdx.x < 256) s_last[threadIdx.x] = -1;
+    // An expert occurs at most once per token. Two masks therefore encode
+    // all 512 routes, and popcount gives a stable rank without a serial loop.
     __syncthreads();
-
-    if (threadIdx.x == 0) {
-        int nu = 0;
-        for (int f = 0; f < 512; ++f) {
-            int eid = s_ids[f] & 255;
-            int ch = s_last[eid];
-            if (ch < 0 || s_ucnt[ch] >= 8) {
-                ch = nu++;
-                s_ueid[ch] = eid;
-                s_ucnt[ch] = 0;
-                s_last[eid] = ch;
-            }
-            int c = s_ucnt[ch]++;
-            s_uflat[ch * 8 + c] = f;
+    int eid = tid < 512 ? s_ids[tid] : 0;
+    int row = tid / 8;
+    if (tid < 512) atomicOr(&members[row / 32][eid], 1u << (row & 31));
+    __syncthreads();
+    if (tid < 256) {
+        int count = __popc(members[0][tid]) + __popc(members[1][tid]);
+        int chunks = (count + 7) / 8, scan = chunks;
+        for (int d = 1; d < 32; d <<= 1) {
+            int x = __shfl_up_sync(0xffffffffu, scan, d);
+            if (lane >= d) scan += x;
         }
-        s_nu = nu;
-        *n_unique = nu;
+        if (lane == 31) totals[warp] = scan;
+        offsets[tid] = scan - chunks;
     }
     __syncthreads();
-
-    int nu = s_nu;
-    if (threadIdx.x < nu) {
-        u_eid[threadIdx.x] = s_ueid[threadIdx.x];
-        u_cnt[threadIdx.x] = s_ucnt[threadIdx.x];
+    if (tid < 256) {
+        int prefix = 0;
+        for (int w = 0; w < warp; ++w) prefix += totals[w];
+        offsets[tid] += prefix;
+        if (tid == 255) *n_unique = prefix + totals[7];
     }
-    for (int idx = threadIdx.x; idx < nu * 8; idx += 1024) {
-        u_flat[idx] = s_uflat[idx];
+    __syncthreads();
+    if (tid < 512) {
+        int rank = __popc(members[row / 32][eid] & ((1u << (row & 31)) - 1));
+        if (row >= 32) rank += __popc(members[0][eid]);
+        int slot = offsets[eid] + rank / 8;
+        u_flat[slot * 8 + (rank & 7)] = tid;
+        if ((rank & 7) == 0) {
+            u_eid[slot] = eid;
+            u_cnt[slot] = min(8, __popc(members[0][eid]) + __popc(members[1][eid]) - rank);
+        }
     }
 }
 
@@ -1046,13 +1052,14 @@ __global__ void q4_gather_sparse_kv_stage_kernel(
     const int32_t* __restrict__  d_pos)
 {
     const int pos_cur = *d_pos;
-    const int max_seq_all = pos_cur + M_BATCH;
-    if (max_seq_all <= kLocalAttnLen) return;
+    const int route = blockIdx.z;
+    const int max_seq_all = pos_cur + route * kRouteSpan + 1;
+    if (pos_cur + M_BATCH <= HOT_LEN) return; // Direct VRAM path needs no staging.
     // Note: runs BEFORE prep_qkv writes the new M_BATCH tokens, so hot_kq/vq has [max(0, pos_cur - HOT_LEN) .. pos_cur - 1]!
     const int vram_start_pre = (pos_cur > HOT_LEN) ? (pos_cur - HOT_LEN) : 0;
     const int hot_start_all  = max_seq_all - kLocalAttnLen;
 
-    const int bi  = blockIdx.x; // 0..255
+    const int bi  = route * kIdxTopBlocks + blockIdx.x;
     const int hkv = blockIdx.y; // 0..1
     const int b   = threadIdx.x >> 5; // 0..3
     const int w   = threadIdx.x & 31; // 0..31
@@ -1100,13 +1107,17 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
     const int32_t* __restrict__  st_tok,    // [1024]
     float* __restrict__          part_o,    // [64, 16, kPrefillKvSplits, 256]
     float* __restrict__          part_ml,   // [64, 16, kPrefillKvSplits, 2]
-    const int32_t* __restrict__  d_pos)
+    const int32_t* __restrict__  d_pos,
+    const int32_t* __restrict__  sel_blk,
+    const int* valid_rows = nullptr)
 {
     const int hkv     = blockIdx.x / kPrefillKvSplits;
     const int sp      = blockIdx.x % kPrefillKvSplits;
     const int m_base  = blockIdx.y * 8; // 0, 8, ..., 56
     const int pos0    = (*d_pos) + m_base;
-    const int max_seq_len = pos0 + 8;
+    const int rows = valid_rows ? *valid_rows : kPrefillM;
+    if (m_base >= rows) return;
+    const int max_seq_len = *d_pos + min(m_base + 8, rows);
 
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
@@ -1116,9 +1127,11 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
     const int group  = lane >> 2;
     const int tid4   = lane & 3;
 
-    const int hot_start  = (max_seq_len > kLocalAttnLen) ? (max_seq_len - kLocalAttnLen) : 0;
+    const int route = m_base / kRouteSpan;
+    const int route_len = *d_pos + route * kRouteSpan + 1;
+    const int hot_start = max(0, route_len - kLocalAttnLen);
     const bool has_hot    = (hot_start + sp * 16) < max_seq_len;
-    const bool has_sparse = (max_seq_len > kLocalAttnLen && st_kq != nullptr);
+    const bool has_sparse = hot_start > 0;
 
     const int tok0 = m_base + q_tile * 2;
     const int tok1 = tok0 + 1;
@@ -1156,7 +1169,7 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
     float m_row0 = -1e30f, l_row0 = 0.0f;
     float m_row1 = -1e30f, l_row1 = 0.0f;
 
-    alignas(16) __shared__ half  s_K[16][256];
+    alignas(16) __shared__ half  s_K[16][264];
     alignas(16) __shared__ half  s_V[16][264];
     __shared__ float s_S[4][4][16][16];
     __shared__ int   s_tok_t[16];
@@ -1292,7 +1305,7 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
         bool valid = (tok_t < max_seq_len);
         if (ld_w == 0) s_tok_t[ld_b] = valid ? tok_t : -1;
         if (valid) {
-            int slot = (tok_t & HOT_MASK) * 2 + hkv;
+            int slot = (st_tok ? (tok_t & HOT_MASK) : tok_t) * 2 + hkv;
             uint32_t kw = __ldg(hot_kq + (size_t)slot * 32 + ld_w);
             float ksc   = __half2float(__ldg(hot_ks + (size_t)slot * 8 + ld_g));
             uint32_t vw = __ldg(hot_vq + (size_t)slot * 32 + ld_w);
@@ -1306,20 +1319,22 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
         run_tile_16(need_mask);
     }
 
-    // Part B: Staged sparse older blocks (100% VRAM + 48 MB L2 cache — ZERO PCIe reads here!)
+    // Up to ring capacity, read selected blocks directly. Beyond it, the gather
+    // ran before the ring was overwritten and staged both hot and cold slots.
     if (has_sparse) {
-        constexpr int kGroups = kIdxTopBlocks / 4; // 64 groups of 16 tokens
+        const bool staged = st_tok && *d_pos + kPrefillM > HOT_LEN;
+        const int kGroups = min(kIdxTopBlocks / 4, (hot_start + 15) / 16);
         for (int bi_grp = sp; bi_grp < kGroups; bi_grp += kPrefillKvSplits) {
-            int st_idx = bi_grp * 16 + ld_b;
-            int tok_t  = __ldg(st_tok + st_idx);
+            int st_idx = route * kIdxTopBlocks * 4 + bi_grp * 16 + ld_b;
+            int tok_t = staged ? st_tok[st_idx] : sel_blk[st_idx >> 2] * 4 + (ld_b & 3);
             bool valid = (tok_t >= 0 && tok_t < hot_start);
             if (ld_w == 0) s_tok_t[ld_b] = valid ? tok_t : -1;
             if (valid) {
-                size_t slot = (size_t)st_idx * 2 + hkv;
-                uint32_t kw = __ldg(st_kq + slot * 32 + ld_w);
-                float ksc   = __half2float(__ldg(st_ks + slot * 8 + ld_g));
-                uint32_t vw = __ldg(st_vq + slot * 32 + ld_w);
-                float vsc   = __half2float(__ldg(st_vs + slot * 8 + ld_g));
+                size_t slot = (size_t)(staged ? st_idx : tok_t) * 2 + hkv;
+                uint32_t kw = __ldg((staged ? st_kq : hot_kq) + slot * 32 + ld_w);
+                float ksc   = __half2float(__ldg((staged ? st_ks : hot_ks) + slot * 8 + ld_g));
+                uint32_t vw = __ldg((staged ? st_vq : hot_vq) + slot * 32 + ld_w);
+                float vsc   = __half2float(__ldg((staged ? st_vs : hot_vs) + slot * 8 + ld_g));
                 unpack_q4_to_smem(kw, ksc, vw, vsc);
             } else {
                 *reinterpret_cast<int4*>(&s_K[ld_b][ld_w * 8]) = make_int4(0, 0, 0, 0);

@@ -4,14 +4,37 @@
 
 A standalone Windows CUDA inference engine built for running large local models fast on 16 GB consumer GPUs:
 
-- **v2.0.0 — [Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B) (`Qwen4-35B-A3B` EXL3):** Custom half-bit per-projection MoE kernels (`2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0` bpw), `64K` hot VRAM Q4 KV ring + `128K` mapped-RAM Q4 KV archive with QSA sparse indexer, `M_VER=3` MTP speculative decoding (with Qwen `1207` `mtp6` override support), and 0-VRAM lazy vision with 128-image LRU caching.
+- **v2.0.1 — [Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B) (`Qwen4-35B-A3B` EXL3):** Mixed-precision EXL3 MoE kernels, up to 128K Q4 KV with QSA sparse indexing, `M_VER=3` MTP speculative decoding (with Qwen `1207` `mtp6` override support), and lazy vision with 128-image LRU caching.
 - **v1.x — [Ember-2-Mini](https://huggingface.co/Kryzern/Ember-2-Mini-GGUF) (`Inkling-2-Mini` GGUF):** `IQ4_NL` DFlash2 speculative decoding, static 128K context on 16 GB, and `0.3s` native vision.
 
 ---
 
 ## Ember-4-35B-A3B (`Qwen4-35B-A3B` EXL3) on RTX 5070 Ti (16 GB Windows)
 
-Single-stream telemetry at `131,072` max context (`12.997 GiB` VRAM loaded, `~0.5–0.8 GiB` free VRAM, zero WDDM spill):
+### v2.0.1: Qwen4 runtime update
+
+The worker now samples the first token, applies penalties before top-k selection, and retains the true top 32 even when multiple winners share a CUDA block. It also uses FP32 recurrent replay, fills the missing MTP cache entry after full acceptance, skips discarded prompt predictions, and parallelizes expert routing. No model files changed.
+
+Verification now selects historical blocks per token, so later drafts cannot choose earlier tokens' attention context. Prefill routes groups of 16 from their first query. When the full device KV cache does not fit with reserved headroom, the worker uses a 64K device ring plus a mapped archive. **Beyond 64K, independent verification can slow decode on that mapped path.** Unbounded sampling (`top_k <= 0`) and `top_k > 32` use a slower CPU fallback.
+
+Matched worker runs on the 12.99 King model, RTX 5070 Ti, 131,072 max context, mapped KV, cold prompts, 256 greedy output tokens. Times include worker communication but not HTTP or model load. Medians of three runs through 16K; single runs above 16K. Different output sequences can affect acceptance and speed.
+
+| Prompt tokens | First token, v2.0.0 → v2.0.1 | Decode tok/s, v2.0.0 → v2.0.1 |
+|---:|---:|---:|
+| 64 | 226 → 70 ms | 298.3 → 319.9 |
+| 1,024 | 739 → 492 ms | 253.5 → 309.3 |
+| 4,096 | 2,376 → 1,904 ms | 266.2 → 301.2 |
+| 8,192 | 4,576 → 3,879 ms | 247.9 → 272.7 |
+| 16,384 | 9,043 → 7,629 ms | 249.2 → 300.7 |
+| 49,152 | 27,049 → 23,515 ms | 237.4 → 251.2 |
+| 98,304 | 54,729 → 49,626 ms | 230.8 → 176.1 |
+| 130,560 | 73,410 → 67,019 ms | 191.2 → 173.8 |
+
+On 24,675 held-out King positions, mean total variation from the 6.05-bpw teacher's sampling distribution fell from 0.05660 to 0.03872 (same batched logits, temperature 1, top-k 20, top-p 0.95). This measures sampling fidelity, not task accuracy. The separate serial `SCORE` run measured KL 0.0234417, 96.14% top-1 agreement and 1.9883 PPL. These short sequences do not test sparse attention. See [validation instructions](https://github.com/Kryzern/ember-engine/blob/main/src/qwen4/VALIDATION.md).
+
+### Historical v2.0.0 benchmarks
+
+The following figures are from the original release, not the matched runs above:
 
 | Context | Prefill Speed | Decode Speed (MTP) | Plain Decode | Avg Accepted (`M_VER=3`) |
 |---|---:|---:|---:|---:|
@@ -26,7 +49,7 @@ Quality (`24,675` held-out tokens across 6 domains vs `6.05 bpw` reference teach
 
 ### Quick start (`Ember-4-35B-A3B`)
 
-1. Download `qwen4_worker.exe`, `ember_qwen4_serve.py`, and `ember_qwen4.bat` from [Releases](https://github.com/Kryzern/ember-engine/releases/latest) (or [Hugging Face](https://huggingface.co/Kryzern/ember-engine)).
+1. Download `qwen4_worker.exe`, `ember_qwen4_serve.py`, `ember_qwen4.bat`, and `SHA256SUMS.txt` from [Hugging Face](https://huggingface.co/Kryzern/ember-engine/tree/main). The [previous v2.0.0 binaries](https://github.com/Kryzern/ember-engine/releases/tag/v2.0.0) remain available.
 2. Download the model:
    ```bash
    hf download Kryzern/Ember-4-35B-A3B --local-dir Ember-4-35B-A3B

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <chrono>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
@@ -503,6 +504,8 @@ struct GraphedQwen4Runner {
     int             mtp_pos   = 0;
     cudaGraph_t     g_mtp_step = nullptr, g_mtp2 = nullptr;
     cudaGraphExec_t ex_mtp_step = nullptr, ex_mtp2 = nullptr;
+    cudaGraphExec_t ex_mtp_kv = nullptr, ex_tail = nullptr;
+    int* d_tail_rows = nullptr;
     int32_t        *d_draft_ids = nullptr; // [2] (draft1, draft2)
     int32_t        *h_draft_ids_pin = nullptr;
 
@@ -541,9 +544,13 @@ struct GraphedQwen4Runner {
     int32_t        *h_round_toks_pin = nullptr;
     float          *h_top_val_pin = nullptr;
     int32_t        *h_top_idx_pin = nullptr;
+    float          *d_tile_val = nullptr;
+    int            *d_tile_id = nullptr, *d_last = nullptr;
+    std::vector<float> wide_logits;
+    std::vector<int> wide_order;
     std::mt19937    rng{1337};
     float          *d_gdn_S_bak = nullptr, *d_gdn_conv_bak = nullptr, *d_ple_conv_bak = nullptr;
-    half           *d_rep_raw_qkv = nullptr, *d_rep_qkv = nullptr;
+    float          *d_rep_raw_qkv = nullptr, *d_rep_qkv = nullptr;
     float          *d_rep_gl = nullptr, *d_rep_bt = nullptr, *d_ple_nc_m = nullptr;
     uint16_t       *d_emb_m = nullptr;
     float          *d_ple_m = nullptr, *d_X_m = nullptr, *d_Xn_m = nullptr;
@@ -657,10 +664,10 @@ struct GraphedQwen4Runner {
                 run_exl3(ly.qsa_idx_qk, base.d_h, kv128.d_idx_qk_m, 2048, 640, 8);
                 size_t qi = (size_t)ly.qsa_i;
                 int max_blks = (kv128.max_seq + kIdxCompRatio - 1) / kIdxCompRatio;
-                uint32_t* hkq = kv128.d_hot_kq + qi * kHotKvLen * 2 * 32;
-                half*     hks = kv128.d_hot_ks + qi * kHotKvLen * 2 * 8;
-                uint32_t* hvq = kv128.d_hot_vq + qi * kHotKvLen * 2 * 32;
-                half*     hvs = kv128.d_hot_vs + qi * kHotKvLen * 2 * 8;
+                uint32_t* hkq = kv128.d_hot_kq + qi * kv128.hot_len * 2 * 32;
+                half*     hks = kv128.d_hot_ks + qi * kv128.hot_len * 2 * 8;
+                uint32_t* hvq = kv128.d_hot_vq + qi * kv128.hot_len * 2 * 32;
+                half*     hvs = kv128.d_hot_vs + qi * kv128.hot_len * 2 * 8;
                 uint32_t* rkq = kv128.d_ram_kq ? (kv128.d_ram_kq + qi * kv128.max_seq * 2 * 32) : nullptr;
                 half*     rks = kv128.d_ram_ks ? (kv128.d_ram_ks + qi * kv128.max_seq * 2 * 8) : nullptr;
                 uint32_t* rvq = kv128.d_ram_vq ? (kv128.d_ram_vq + qi * kv128.max_seq * 2 * 32) : nullptr;
@@ -725,7 +732,7 @@ struct GraphedQwen4Runner {
         }
     }
 
-    void record_mtp_step() {
+    void record_mtp_step(bool kv_only = false) {
         // Inputs: d_mtp_X[4, 2048] (previous layer-39 or previous mtp_X), base.d_emb_bf16[2048] (next tok emb)
         // Output: updated d_mtp_X[4, 2048], next draft token in *d_best_id!
         // Parallelize fc_embedding (stream2) & fc_hidden (stream)!
@@ -749,16 +756,20 @@ struct GraphedQwen4Runner {
         q4_hc8_up_mix_fused_kernel<<<2048 / 8, 256, 0, stream>>>(ly.attn_hc.up_q, ly.attn_hc.up_sc, base.d_gr_t, base.d_Xn, base.d_h);
 
         fork_s2();
-        run_exl3(ly.qsa_q, base.d_h, base.d_qkv, 2048, 8192, 1);
+        if (!kv_only) run_exl3(ly.qsa_q, base.d_h, base.d_qkv, 2048, 8192, 1);
         q4_pair_rot_in_opt_gate_kernel<<<dim3(2048 / 128, 2), 32, 0, stream2>>>(base.d_h, ly.qsa_k.suh, ly.qsa_v.suh, d_xrot_m2, d_xrot_m2 + 2048, 2048);
         exl3_pair_splitk_mma_kernel<8, 2><<<dim3(4, 8, 2), 256, 0, stream2>>>(d_xrot_m2, ly.qsa_k.trellis, d_xrot_m2 + 2048, ly.qsa_v.trellis, d_splitk_m2, d_splitk_m2 + 4096, 2048, 512, 8);
         q4_pair_splitk_reduce_kernel<<<dim3(4, 2), 32, 0, stream2>>>(d_splitk_m2, ly.qsa_k.svh, base.d_z, d_splitk_m2 + 4096, ly.qsa_v.svh, base.d_z + 512, 512, 8);
         join_s2();
         q4_qsa_prep_qkv_q4_m_kernel<1, kMtpKvMask><<<dim3(18, 1), 32, 0, stream>>>(
-            base.d_qkv, base.d_z, base.d_z + 512, ly.qsa_q_norm, ly.qsa_k_norm,
+            kv_only ? nullptr : base.d_qkv, base.d_z, base.d_z + 512, ly.qsa_q_norm, ly.qsa_k_norm,
             base.d_q_qsa, base.d_gate_qsa,
             kv128.d_mtp_kq, kv128.d_mtp_ks, kv128.d_mtp_vq, kv128.d_mtp_vs,
             nullptr, nullptr, nullptr, nullptr, d_mtp_pos, 1e-6f);
+        if (kv_only) {
+            q4_inc_pos_kernel<<<1, 1, 0, stream>>>(d_mtp_pos);
+            return;
+        }
         q4_qsa_attn_q4_128k_split_m_kernel<1, 1, kMtpKvLen, kMtpKvMask><<<dim3(2 * kKvSplits, 1), 256, 0, stream>>>(
             base.d_q_qsa,
             kv128.d_mtp_kq, kv128.d_mtp_ks, kv128.d_mtp_vq, kv128.d_mtp_vs,
@@ -906,10 +917,10 @@ struct GraphedQwen4Runner {
             } else {
                 size_t qi = (size_t)ly.qsa_i;
                 int max_blks = (kv128.max_seq + kIdxCompRatio - 1) / kIdxCompRatio;
-                uint32_t* hkq = kv128.d_hot_kq + qi * kHotKvLen * 2 * 32;
-                half*     hks = kv128.d_hot_ks + qi * kHotKvLen * 2 * 8;
-                uint32_t* hvq = kv128.d_hot_vq + qi * kHotKvLen * 2 * 32;
-                half*     hvs = kv128.d_hot_vs + qi * kHotKvLen * 2 * 8;
+                uint32_t* hkq = kv128.d_hot_kq + qi * kv128.hot_len * 2 * 32;
+                half*     hks = kv128.d_hot_ks + qi * kv128.hot_len * 2 * 8;
+                uint32_t* hvq = kv128.d_hot_vq + qi * kv128.hot_len * 2 * 32;
+                half*     hvs = kv128.d_hot_vs + qi * kv128.hot_len * 2 * 8;
                 uint32_t* rkq = kv128.d_ram_kq ? (kv128.d_ram_kq + qi * kv128.max_seq * 2 * 32) : nullptr;
                 half*     rks = kv128.d_ram_ks ? (kv128.d_ram_ks + qi * kv128.max_seq * 2 * 8) : nullptr;
                 uint32_t* rvq = kv128.d_ram_vq ? (kv128.d_ram_vq + qi * kv128.max_seq * 2 * 32) : nullptr;
@@ -931,16 +942,16 @@ struct GraphedQwen4Runner {
                 run_exl3_m<M>(ly.qsa_idx_qk, d_h_m, kv128.d_idx_qk_m, 2048, 640, 16, nullptr, nullptr, stream2, d_xrot_m2, d_splitk_m2);
                 q4_qsa_idx_prep_m_kernel<M><<<dim3(5, M), 32, 0, stream2>>>(
                     kv128.d_idx_qk_m, ly.qsa_idx_qln, ly.qsa_idx_kln, ikq, iks, d_pos, 1e-6f);
-                q4_qsa_idx_score_m_kernel<1, M><<<dim3(70, 1), 256, 0, stream2>>>(
+                q4_qsa_idx_score_m_kernel<M><<<dim3(70, M), 256, 0, stream2>>>(
                     kv128.d_idx_qk_m, ikq, iks, kv128.d_blk_sc, d_pos, max_blks);
-                q4_qsa_idx_select_top_m_kernel<1, M><<<1, 256, 0, stream2>>>(
+                q4_qsa_idx_select_top_m_kernel<M><<<M, 256, 0, stream2>>>(
                     kv128.d_blk_sc, kv128.d_sel_blk, d_pos, max_blks);
                 join_s2();
 
                 q4_qsa_prep_qkv_q4_m_kernel<M, kHotKvMask><<<dim3(18, M), 32, 0, stream>>>(
                     d_qkv_m, d_z_m, d_z_m + M * 512, ly.qsa_q_norm, ly.qsa_k_norm,
                     d_q_qsa_m, d_gate_qsa_m, hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, d_pos, 1e-6f);
-                constexpr int M_BLK = (M == 8) ? 4 : M;
+                constexpr int M_BLK = 1; // Independent causal routing for every verification row.
                 constexpr int N_MGRP = M / M_BLK;
                 q4_qsa_attn_q4_128k_split_m_kernel<M, M_BLK, kHotKvLen, kHotKvMask><<<dim3(2 * kKvSplits, N_MGRP), 256, 0, stream>>>(
                     d_q_qsa_m, hkq, hks, hvq, hvs, rkq, rks, rvq, rvs,
@@ -987,7 +998,7 @@ struct GraphedQwen4Runner {
             run_gr_m<M>(final_hc);
             run_exl3_m<M>(lm_head, d_h_m, d_logits_m, 2048, 248320, 1);
             q4_argmax_m_block_kernel<<<dim3(256, M), 256, 0, stream>>>(d_logits_m, d_am_val_m, d_am_idx_m, 248320);
-            q4_topk32_m_final_kernel<<<M, 32, 0, stream>>>(d_am_val_m, d_am_idx_m, d_top_val_m, d_top_idx_m, d_best_ids_m);
+            q4_argmax_m_final_kernel<<<M, 1, 0, stream>>>(d_am_val_m, d_am_idx_m, d_best_ids_m, 256);
         }
     }
 
@@ -1029,7 +1040,7 @@ struct GraphedQwen4Runner {
     }
 
     // Dedicated M = 64 Ultra-Fast Tensor-Core Batched Prefill (Target: 2,000+ tok/s!)
-    void record_40_layers_prefill64() {
+    void record_40_layers_prefill64(const int* valid_rows = nullptr) {
         q4_expand_streams_m_kernel<M_PRE><<<dim3(2048 / 256, M_PRE), 256, 0, stream>>>(d_emb_m, d_X_m);
 
         for (int i = 0; i < 40; ++i) {
@@ -1041,7 +1052,7 @@ struct GraphedQwen4Runner {
                 q4_grouped_rmsnorm_m_kernel<false, true, M_PRE><<<dim3(4, M_PRE), 256, 0, stream>>>(d_qkv_m, ly.ple_norm_k, d_qkv_m, 1e-6f);
                 q4_ple_gate_m_kernel<M_PRE><<<dim3(4, M_PRE), 256, 0, stream>>>(d_Xn_m, d_qkv_m, d_h_m, d_Xn_m);
                 q4_grouped_rmsnorm_m_kernel<false, true, M_PRE><<<dim3(4, M_PRE), 256, 0, stream>>>(d_Xn_m,  ly.ple_norm_conv, d_ple_nc_m, 1e-6f);
-                q4_ple_dilated_conv_add_m_kernel<M_PRE><<<8192 / 256, 256, 0, stream>>>(d_X_m, d_Xn_m, d_ple_nc_m, base.d_ple_conv, ly.ple_conv1d);
+                q4_ple_dilated_conv_add_m_kernel<M_PRE><<<8192 / 256, 256, 0, stream>>>(d_X_m, d_Xn_m, d_ple_nc_m, base.d_ple_conv, ly.ple_conv1d, valid_rows);
             }
 
             run_gr_m64(ly.attn_hc);
@@ -1049,7 +1060,7 @@ struct GraphedQwen4Runner {
                 fork_s2();
                 run_exl3_m64(ly.gdn_qkv, d_h_m, d_qkv_m, 2048, 8192, 1);
                 q4_gdn_conv1d_silu_m_kernel<M_PRE><<<8192 / 256, 256, 0, stream>>>(
-                    base.d_gdn_conv + (size_t)ly.gdn_i * 8192 * 4, ly.gdn_conv, d_qkv_m, nullptr, nullptr);
+                    base.d_gdn_conv + (size_t)ly.gdn_i * 8192 * 4, ly.gdn_conv, d_qkv_m, nullptr, nullptr, valid_rows);
 
                 run_exl3_m64(ly.gdn_z, d_h_m, d_z_m, 2048, 4096, 2, nullptr, nullptr, stream2, d_xrot_m2, d_splitk_m2);
                 q4_gdn_ab_gates_fused_m_kernel<M_PRE><<<dim3(32, M_PRE), 128, 0, stream2>>>(
@@ -1057,17 +1068,17 @@ struct GraphedQwen4Runner {
                 join_s2();
 
                 q4_gdn_step_m64_strided_kernel<<<dim3(16, 32), 128, 0, stream>>>(
-                    base.d_gdn_S + (size_t)ly.gdn_i * 32 * 128 * 128, d_qkv_m, d_glog_m, d_beta_m, d_attn_y_m);
+                    base.d_gdn_S + (size_t)ly.gdn_i * 32 * 128 * 128, d_qkv_m, d_glog_m, d_beta_m, d_attn_y_m, valid_rows);
                 q4_gdn_gated_rmsnorm_rot_in_m_kernel<M_PRE><<<dim3(32, M_PRE), 32, 0, stream>>>(
                     d_attn_y_m, d_z_m, ly.gdn_norm, ly.gdn_o.suh, d_xrot_m, 1e-6f);
                 run_exl3_m64(ly.gdn_o, nullptr, nullptr, 4096, 2048, 4, d_X_m, d_post_m, stream, d_xrot_m, d_splitk_m, true);
             } else {
                 size_t qi = (size_t)ly.qsa_i;
                 int max_blks = (kv128.max_seq + kIdxCompRatio - 1) / kIdxCompRatio;
-                uint32_t* hkq = kv128.d_hot_kq + qi * kHotKvLen * 2 * 32;
-                half*     hks = kv128.d_hot_ks + qi * kHotKvLen * 2 * 8;
-                uint32_t* hvq = kv128.d_hot_vq + qi * kHotKvLen * 2 * 32;
-                half*     hvs = kv128.d_hot_vs + qi * kHotKvLen * 2 * 8;
+                uint32_t* hkq = kv128.d_hot_kq + qi * kv128.hot_len * 2 * 32;
+                half*     hks = kv128.d_hot_ks + qi * kv128.hot_len * 2 * 8;
+                uint32_t* hvq = kv128.d_hot_vq + qi * kv128.hot_len * 2 * 32;
+                half*     hvs = kv128.d_hot_vs + qi * kv128.hot_len * 2 * 8;
                 uint32_t* rkq = kv128.d_ram_kq ? (kv128.d_ram_kq + qi * kv128.max_seq * 2 * 32) : nullptr;
                 half*     rks = kv128.d_ram_ks ? (kv128.d_ram_ks + qi * kv128.max_seq * 2 * 8) : nullptr;
                 uint32_t* rvq = kv128.d_ram_vq ? (kv128.d_ram_vq + qi * kv128.max_seq * 2 * 32) : nullptr;
@@ -1089,24 +1100,23 @@ struct GraphedQwen4Runner {
 
                 run_exl3_m64(ly.qsa_idx_qk, d_h_m, kv128.d_idx_qk_m, 2048, 640, 8, nullptr, nullptr, stream2, d_xrot_m2, d_splitk_m2);
                 q4_qsa_idx_prep_m_kernel<M_PRE><<<dim3(5, M_PRE), 32, 0, stream2>>>(
-                    kv128.d_idx_qk_m, ly.qsa_idx_qln, ly.qsa_idx_kln, ikq, iks, d_pos, 1e-6f);
-                q4_qsa_idx_score_m_kernel<1, M_PRE><<<dim3(70, 1), 256, 0, stream2>>>(
+                    kv128.d_idx_qk_m, ly.qsa_idx_qln, ly.qsa_idx_kln, ikq, iks, d_pos, 1e-6f, valid_rows);
+                q4_qsa_idx_score_m_kernel<kRouteGroups, kRouteSpan><<<dim3(70, kRouteGroups), 256, 0, stream2>>>(
                     kv128.d_idx_qk_m, ikq, iks, kv128.d_blk_sc, d_pos, max_blks);
-                q4_qsa_idx_select_top_m_kernel<1, M_PRE><<<1, 256, 0, stream2>>>(
+                q4_qsa_idx_select_top_m_kernel<kRouteGroups, kRouteSpan><<<kRouteGroups, 256, 0, stream2>>>(
                     kv128.d_blk_sc, kv128.d_sel_blk, d_pos, max_blks);
-                // Stage sparse KV ONCE into 0.56 MiB VRAM (overlapped with qsa_q on stream -> 0 PCIe during attn!)
-                q4_gather_sparse_kv_stage_kernel<M_PRE, kHotKvLen, kHotKvMask><<<dim3(kIdxTopBlocks, 2), 128, 0, stream2>>>(
+                if (rkq) q4_gather_sparse_kv_stage_kernel<M_PRE, kHotKvLen, kHotKvMask><<<dim3(kIdxTopBlocks, 2, kRouteGroups), 128, 0, stream2>>>(
                     hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, kv128.d_sel_blk,
                     kv128.d_stage_kq, kv128.d_stage_ks, kv128.d_stage_vq, kv128.d_stage_vs, kv128.d_stage_tok, d_pos);
                 join_s2();
 
                 q4_qsa_prep_qkv_q4_m_kernel<M_PRE, kHotKvMask><<<dim3(18, M_PRE), 32, 0, stream>>>(
                     d_qkv_m, d_z_m, d_z_m + M_PRE * 512, ly.qsa_q_norm, ly.qsa_k_norm,
-                    d_q_qsa_m, d_gate_qsa_m, hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, d_pos, 1e-6f);
+                    d_q_qsa_m, d_gate_qsa_m, hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, d_pos, 1e-6f, valid_rows);
                 q4_qsa_attn_q4_tc_prefill64_kernel<kHotKvLen, kHotKvMask><<<dim3(2 * kPrefillKvSplits, 8), 512, 0, stream>>>(
                     d_q_qsa_m, hkq, hks, hvq, hvs,
                     kv128.d_stage_kq, kv128.d_stage_ks, kv128.d_stage_vq, kv128.d_stage_vs, kv128.d_stage_tok,
-                    kv128.d_part_o, kv128.d_part_ml, d_pos);
+                    kv128.d_part_o, kv128.d_part_ml, d_pos, kv128.d_sel_blk, valid_rows);
                 q4_qsa_attn_q8_128k_reduce_m_kernel<M_PRE, kPrefillKvSplits><<<dim3(16, M_PRE), 32, 0, stream>>>(
                     kv128.d_part_o, kv128.d_part_ml, d_gate_qsa_m, ly.qsa_o.suh, d_xrot_m, nullptr);
                 run_exl3_m64(ly.qsa_o, nullptr, nullptr, 4096, 2048, 4, d_X_m, d_post_m, stream, d_xrot_m, d_splitk_m, true);
@@ -1120,11 +1130,11 @@ struct GraphedQwen4Runner {
             q4_router_topk_dedup_m64_kernel<<<1, 1024, 0, stream>>>(d_rtr_m, d_topk_ids_m, d_topk_w_m, d_u_eid, d_u_cnt, d_u_flat, d_n_unique);
             if (d_ecnt) q4_expert_count_kernel<<<1, 512, 0, stream>>>(d_topk_ids_m, d_topk_w_m, 64, i, d_ecnt, d_ewsum);
             q4_moe16_gu_rot_in_m_kernel<M_PRE><<<dim3(2048 / 128, 16 * M_PRE), 32, 0, stream>>>(d_h_m, ly.d_eg_suh, ly.d_eu_suh, d_topk_ids_m, d_moe_xrot_m);
-            if (ly.exp_w16 == 56) q4_moe16_gu_dedup_mma_m64_kernel<3, true ><<<dim3(512/128, 1, 2 * kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_eg_tr, ly.d_eg_svh, ly.d_eu_tr, ly.d_eu_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_g_m, d_moe_u_m, ly.d_ek);
-            else                  q4_moe16_gu_dedup_mma_m64_kernel<3, false><<<dim3(512/128, 1, 2 * kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_eg_tr, ly.d_eg_svh, ly.d_eu_tr, ly.d_eu_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_g_m, d_moe_u_m, ly.d_ek);
+            if (ly.exp_w16 == 56) q4_moe16_gu_dedup_mma_m_kernel<3, true, 8><<<dim3(512/128, 1, 2 * kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_eg_tr, ly.d_eg_svh, ly.d_eu_tr, ly.d_eu_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_g_m, d_moe_u_m, ly.d_ek);
+            else                  q4_moe16_gu_dedup_mma_m_kernel<3, false, 8><<<dim3(512/128, 1, 2 * kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_eg_tr, ly.d_eg_svh, ly.d_eu_tr, ly.d_eu_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_g_m, d_moe_u_m, ly.d_ek);
             q4_moe8_swiglu_rot_in_m_kernel<M_PRE><<<dim3(512 / 128, 8 * M_PRE), 32, 0, stream>>>(d_moe_g_m, d_moe_u_m, ly.d_ed_suh, d_topk_ids_m, d_moe_xrot_m);
-            if (ly.exp_w16 == 56) q4_moe8_down_dedup_mma_m64_kernel<3, true ><<<dim3(2048/128, 1, kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_ed_tr, ly.d_ed_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_y_m, ly.d_ek);
-            else                  q4_moe8_down_dedup_mma_m64_kernel<3, false><<<dim3(2048/128, 1, kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_ed_tr, ly.d_ed_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_y_m, ly.d_ek);
+            if (ly.exp_w16 == 56) q4_moe8_down_dedup_mma_m_kernel<3, true, 8><<<dim3(2048/128, 1, kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_ed_tr, ly.d_ed_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_y_m, ly.d_ek);
+            else                  q4_moe8_down_dedup_mma_m_kernel<3, false, 8><<<dim3(2048/128, 1, kMaxMoeChunks), 256, 0, stream>>>(d_moe_xrot_m, ly.d_ed_tr, ly.d_ed_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_y_m, ly.d_ek);
 
             // Pair-Fused Split-K Shared Expert on stream2 (1x weight load for ALL 64 tokens!)
             q4_pair_rot_in_m_opt_gate_kernel<M_PRE><<<dim3(2048 / 128, 2 * M_PRE + 1), 32, 0, stream2>>>(
@@ -1157,7 +1167,6 @@ struct GraphedQwen4Runner {
         // Pass max_ctx=0 to base so old FP16 d_qsa_k/v is NOT allocated; kv128 owns 128K Q4_0 KV + indexer!
         if (!base.init(dir, 0, true /*quantize_hc8*/, true /*load_mtp*/)) return false;
         base.max_seq = max_ctx;
-        if (!kv128.init(max_ctx, M_PRE)) return false;
         cudaStreamCreate(&stream);
         cudaStreamCreate(&stream2);
         cudaStreamCreate(&stream_bak);
@@ -1180,6 +1189,13 @@ struct GraphedQwen4Runner {
         cudaMalloc(&d_best_id,   sizeof(int32_t));
         cudaMalloc(&d_splitk_buf, 8 * 4096 * sizeof(float));
         cudaHostAlloc(&h_ple_pinned, 2048 * sizeof(float), cudaHostAllocDefault);
+        cudaMalloc(&d_tile_val, M_VER * kSampleTiles * 32 * sizeof(float));
+        cudaMalloc(&d_tile_id, M_VER * kSampleTiles * 32 * sizeof(int));
+        cudaMalloc(&d_last, kVocab * sizeof(int));
+        cudaMalloc(&d_top_val_m, M_VER * 32 * sizeof(float));
+        cudaMalloc(&d_top_idx_m, M_VER * 32 * sizeof(int));
+        cudaHostAlloc(&h_top_val_pin, M_VER * 32 * sizeof(float), cudaHostAllocDefault);
+        cudaHostAlloc(&h_top_idx_pin, M_VER * 32 * sizeof(int), cudaHostAllocDefault);
 
         int gi = 0, qi = 0;
         for (int i = 0; i < 40; ++i) {
@@ -1269,17 +1285,7 @@ struct GraphedQwen4Runner {
             }
         }
 
-        // Capture BOTH static CUDA Graphs once at startup!
         cudaMemset(d_pos, 0, sizeof(int32_t));
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-        record_40_layers(false);
-        cudaStreamEndCapture(stream, &g_prefill);
-        cudaGraphInstantiate(&ex_prefill, g_prefill, nullptr, nullptr, 0);
-
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-        record_40_layers(true);
-        cudaStreamEndCapture(stream, &g_decode);
-        cudaGraphInstantiate(&ex_decode, g_decode, nullptr, nullptr, 0);
 
         // Resolve & capture MTP Block 40 graph if loaded in VRAM!
         if (base.model.get("mtp.fc_hidden.trellis") != nullptr) {
@@ -1364,8 +1370,10 @@ struct GraphedQwen4Runner {
             am(&d_gdn_S_bak,    (size_t)30 * 32 * 128 * 128 * 4);
             am(&d_gdn_conv_bak, (size_t)30 * 8192 * 4 * 4);
             am(&d_ple_conv_bak, (size_t)8192 * 10 * 4);
-            am(&d_rep_raw_qkv,  (size_t)30 * M_VER * 8192 * 2);
-            am(&d_rep_qkv,      (size_t)30 * M_VER * 8192 * 2);
+            am(&d_rep_raw_qkv,  (size_t)30 * M_VER * 8192 * sizeof(float));
+            am(&d_rep_qkv,      (size_t)30 * M_VER * 8192 * sizeof(float));
+            am(&d_tail_rows, sizeof(int));
+            cudaMemcpy(d_tail_rows, &M_PRE, sizeof(int), cudaMemcpyHostToDevice);
             am(&d_rep_gl,       (size_t)30 * M_VER * 32 * 4);
             am(&d_rep_bt,       (size_t)30 * M_VER * 32 * 4);
             am(&d_ple_nc_m,     (size_t)M_PRE * 8192 * 4);
@@ -1409,14 +1417,10 @@ struct GraphedQwen4Runner {
             am(&d_ple_meta,     sizeof(PleGpuMeta));
             am(&d_ple_hist,     2 * sizeof(int64_t));
             am(&d_round_toks,   M_VER * sizeof(int32_t));
-            am(&d_top_val_m,    (size_t)M_VER * 32 * sizeof(float));
-            am(&d_top_idx_m,    (size_t)M_VER * 32 * sizeof(int32_t));
             cudaHostAlloc(&h_emb_m_pin,      (size_t)M_PRE * 2048 * 2, cudaHostAllocDefault);
             cudaHostAlloc(&h_ple_m_pin,      (size_t)M_PRE * 2048 * 4, cudaHostAllocDefault);
             cudaHostAlloc(&h_best_m_pin,     (size_t)M_VER * 4,        cudaHostAllocDefault);
             cudaHostAlloc(&h_round_toks_pin, (size_t)M_VER * 4,        cudaHostAllocDefault);
-            cudaHostAlloc(&h_top_val_pin,    (size_t)M_VER * 32 * 4,   cudaHostAllocDefault);
-            cudaHostAlloc(&h_top_idx_pin,    (size_t)M_VER * 32 * 4,   cudaHostAllocDefault);
 
             // Upload PleGpuMeta for zero-sync GPU PLE lookup!
             if (base.ple_table.loaded) {
@@ -1432,19 +1436,45 @@ struct GraphedQwen4Runner {
                 cudaMemcpy(d_ple_meta, &pm, sizeof(PleGpuMeta), cudaMemcpyHostToDevice);
             }
 
+        }
+        if (!kv128.init(max_ctx, M_PRE)) return false;
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        record_40_layers(false);
+        cudaStreamEndCapture(stream, &g_prefill);
+        cudaGraphInstantiate(&ex_prefill, g_prefill, nullptr, nullptr, 0);
+
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        record_40_layers(true);
+        cudaStreamEndCapture(stream, &g_decode);
+        cudaGraphInstantiate(&ex_decode, g_decode, nullptr, nullptr, 0);
+
+        if (has_mtp) {
             cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
             record_mtp_step();
             cudaStreamEndCapture(stream, &g_mtp_step);
             cudaGraphInstantiate(&ex_mtp_step, g_mtp_step, nullptr, nullptr, 0);
 
+            cudaGraph_t scratch;
             cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-            record_40_layers_m<M_VER>(true, false);
+            record_mtp_step(true);
+            cudaStreamEndCapture(stream, &scratch);
+            cudaGraphInstantiate(&ex_mtp_kv, scratch, nullptr, nullptr, 0);
+            cudaGraphDestroy(scratch);
+
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            record_40_layers_m<M_VER>(false, false);
+            cudaStreamEndCapture(stream, &scratch);
+            cudaGraphInstantiate(&ex_tail, scratch, nullptr, nullptr, 0);
+            cudaGraphDestroy(scratch);
+
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            record_40_layers_m<M_VER>(true, true);
             cudaStreamEndCapture(stream, &g_verify5);
             cudaGraphInstantiate(&ex_verify5, g_verify5, nullptr, nullptr, 0);
 
             // Dedicated M_PRE = 64 Ultra-Fast Tensor-Core Batched Prefill Graphs!
             cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-            record_40_layers_prefill64();
+            record_40_layers_prefill64(d_tail_rows);
             cudaStreamEndCapture(stream, &g_prefill8);
             cudaGraphInstantiate(&ex_prefill8, g_prefill8, nullptr, nullptr, 0);
 
@@ -1522,6 +1552,9 @@ struct GraphedQwen4Runner {
     }
 
     void reset() {
+        // The KV archive belongs to just one sequence, not to the host snapshots.
+        snap_prefill.tokens.clear();
+        snap_postgen.tokens.clear();
         base.reset();
         cudaMemsetAsync(d_pos, 0, sizeof(int32_t), stream);
         if (has_mtp) {
@@ -1545,10 +1578,10 @@ struct GraphedQwen4Runner {
         if (base.pos > peak_pos_since_reset) peak_pos_since_reset = base.pos;
     }
 
-    // Fast M_PRE = 32 batched prefill (fallback for chunks containing <|image_pad|> embeddings)
-    void prefill_m8(const int32_t toks[M_PRE], size_t& img_cursor) {
+    // The matmuls stay 64-wide. Only real rows may update recurrent state, KV or history.
+    void prefill_m8(const int32_t* toks, size_t& img_cursor, int rows = M_PRE) {
         int64_t t2 = base.hist_t2, t1 = base.hist_t1;
-        for (int m = 0; m < M_PRE; ++m) {
+        for (int m = 0; m < rows; ++m) {
             const uint16_t* row = get_emb_row(toks[m], img_cursor);
             std::memcpy(h_emb_m_pin + (size_t)m * 2048, row, 2048 * 2);
             base.ple_table.lookup(t2, t1, (int64_t)toks[m], h_ple_m_pin + (size_t)m * 2048);
@@ -1556,13 +1589,18 @@ struct GraphedQwen4Runner {
             else { t2 = t1; t1 = toks[m]; }
         }
         base.hist_t2 = t2; base.hist_t1 = t1;
+        for (int m = rows; m < M_PRE; ++m) {
+            std::memcpy(h_emb_m_pin + m * 2048, h_emb_m_pin, 2048 * 2);
+            std::memcpy(h_ple_m_pin + m * 2048, h_ple_m_pin, 2048 * 4);
+        }
+        cudaMemcpyAsync(d_tail_rows, &rows, sizeof(int), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_emb_m, h_emb_m_pin, (size_t)M_PRE * 2048 * 2, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_ple_m, h_ple_m_pin, (size_t)M_PRE * 2048 * 4, cudaMemcpyHostToDevice, stream);
         cudaGraphLaunch(ex_prefill8, stream);
-        base.pos += M_PRE;
+        base.pos += rows;
         if (base.pos > peak_pos_since_reset) peak_pos_since_reset = base.pos;
         cudaMemcpyAsync(d_pos, &base.pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(base.d_X, d_X_m + (size_t)(M_PRE - 1) * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(base.d_X, d_X_m + (size_t)(rows - 1) * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
         cudaStreamSynchronize(stream);
     }
 
@@ -1626,9 +1664,10 @@ struct GraphedQwen4Runner {
         cudaMemcpyAsync(base.d_ple_conv, best->ple_conv.data(), best->ple_conv.size() * 4, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(base.d_X,        best->X.data(),        best->X.size() * 4,        cudaMemcpyHostToDevice, stream);
         // If later generation/requests wrapped the hot VRAM ring past best->pos, restore hot slots from RAM archive!
-        if (peak_pos_since_reset > best->pos) {
-            kv128.restore_hot_from_ram(std::max(0, best->pos - kHotKvLen), best->pos, stream);
-        }
+        // Only slots overwritten by wrap need restoring. Include the two uncommitted drafts.
+        const int overwritten = std::min(best->pos, peak_pos_since_reset + M_VER - 1 - kHotKvLen);
+        kv128.restore_hot_from_ram(std::max(0, best->pos - kHotKvLen), overwritten, stream);
+        if (best == &snap_prefill) snap_postgen.tokens.clear();
         cudaStreamSynchronize(stream);
         std::fprintf(stderr, "[PREFIX-CACHE] HIT %zu / %zu tokens restored in VRAM/RAM!\n",
                      best->tokens.size(), prompt.size());
@@ -1796,10 +1835,10 @@ struct GraphedQwen4Runner {
                         const auto& ly = L[i];
                         size_t qi = (size_t)ly.qsa_i;
                         int max_blks = (kv128.max_seq + kIdxCompRatio - 1) / kIdxCompRatio;
-                        uint32_t* hkq = kv128.d_hot_kq + qi * kHotKvLen * 2 * 32;
-                        half*     hks = kv128.d_hot_ks + qi * kHotKvLen * 2 * 8;
-                        uint32_t* hvq = kv128.d_hot_vq + qi * kHotKvLen * 2 * 32;
-                        half*     hvs = kv128.d_hot_vs + qi * kHotKvLen * 2 * 8;
+                        uint32_t* hkq = kv128.d_hot_kq + qi * kv128.hot_len * 2 * 32;
+                        half*     hks = kv128.d_hot_ks + qi * kv128.hot_len * 2 * 8;
+                        uint32_t* hvq = kv128.d_hot_vq + qi * kv128.hot_len * 2 * 32;
+                        half*     hvs = kv128.d_hot_vs + qi * kv128.hot_len * 2 * 8;
                         uint32_t* rkq = kv128.d_ram_kq ? (kv128.d_ram_kq + qi * kv128.max_seq * 2 * 32) : nullptr;
                         half*     rks = kv128.d_ram_ks ? (kv128.d_ram_ks + qi * kv128.max_seq * 2 * 8) : nullptr;
                         uint32_t* rvq = kv128.d_ram_vq ? (kv128.d_ram_vq + qi * kv128.max_seq * 2 * 32) : nullptr;
@@ -1807,11 +1846,11 @@ struct GraphedQwen4Runner {
                         int8_t*   ikq = kv128.d_idx_kq + qi * max_blks * 128;
                         half*     iks = kv128.d_idx_ks + qi * max_blks;
                         q4_qsa_idx_prep_m_kernel<M_PRE><<<dim3(5, M_PRE), 32, 0, stream>>>(kv128.d_idx_qk_m, ly.qsa_idx_qln, ly.qsa_idx_kln, ikq, iks, d_pos, 1e-6f);
-                        q4_qsa_idx_score_m_kernel<1, M_PRE><<<dim3(70, 1), 256, 0, stream>>>(kv128.d_idx_qk_m, ikq, iks, kv128.d_blk_sc, d_pos, max_blks);
-                        q4_qsa_idx_select_top_m_kernel<1, M_PRE><<<1, 256, 0, stream>>>(kv128.d_blk_sc, kv128.d_sel_blk, d_pos, max_blks);
-                        q4_gather_sparse_kv_stage_kernel<M_PRE, kHotKvLen, kHotKvMask><<<dim3(kIdxTopBlocks, 2), 128, 0, stream>>>(hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, kv128.d_sel_blk, kv128.d_stage_kq, kv128.d_stage_ks, kv128.d_stage_vq, kv128.d_stage_vs, kv128.d_stage_tok, d_pos);
+                        q4_qsa_idx_score_m_kernel<kRouteGroups, kRouteSpan><<<dim3(70, kRouteGroups), 256, 0, stream>>>(kv128.d_idx_qk_m, ikq, iks, kv128.d_blk_sc, d_pos, max_blks);
+                        q4_qsa_idx_select_top_m_kernel<kRouteGroups, kRouteSpan><<<kRouteGroups, 256, 0, stream>>>(kv128.d_blk_sc, kv128.d_sel_blk, d_pos, max_blks);
+                        if (rkq) q4_gather_sparse_kv_stage_kernel<M_PRE, kHotKvLen, kHotKvMask><<<dim3(kIdxTopBlocks, 2, kRouteGroups), 128, 0, stream>>>(hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, kv128.d_sel_blk, kv128.d_stage_kq, kv128.d_stage_ks, kv128.d_stage_vq, kv128.d_stage_vs, kv128.d_stage_tok, d_pos);
                         q4_qsa_prep_qkv_q4_m_kernel<M_PRE, kHotKvMask><<<dim3(18, M_PRE), 32, 0, stream>>>(d_qkv_m, d_z_m, d_z_m + M_PRE * 512, ly.qsa_q_norm, ly.qsa_k_norm, d_q_qsa_m, d_gate_qsa_m, hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, d_pos, 1e-6f);
-                        q4_qsa_attn_q4_tc_prefill64_kernel<kHotKvLen, kHotKvMask><<<dim3(2 * kPrefillKvSplits, 8), 512, 0, stream>>>(d_q_qsa_m, hkq, hks, hvq, hvs, kv128.d_stage_kq, kv128.d_stage_ks, kv128.d_stage_vq, kv128.d_stage_vs, kv128.d_stage_tok, kv128.d_part_o, kv128.d_part_ml, d_pos);
+                        q4_qsa_attn_q4_tc_prefill64_kernel<kHotKvLen, kHotKvMask><<<dim3(2 * kPrefillKvSplits, 8), 512, 0, stream>>>(d_q_qsa_m, hkq, hks, hvq, hvs, kv128.d_stage_kq, kv128.d_stage_ks, kv128.d_stage_vq, kv128.d_stage_vs, kv128.d_stage_tok, kv128.d_part_o, kv128.d_part_ml, d_pos, kv128.d_sel_blk);
                         q4_qsa_attn_q8_128k_reduce_m_kernel<M_PRE, kPrefillKvSplits><<<dim3(16, M_PRE), 32, 0, stream>>>(kv128.d_part_o, kv128.d_part_ml, d_gate_qsa_m, ly.qsa_o.suh, d_xrot_m, nullptr);
                     }
                 }, 5);
@@ -1884,7 +1923,7 @@ struct GraphedQwen4Runner {
             v_lm = time_ms([&]() {
                 run_exl3_m<M_VER>(lm_head, d_h_m, d_logits_m, 2048, 248320, 1);
                 q4_argmax_m_block_kernel<<<dim3(256, M_VER), 256, 0, stream>>>(d_logits_m, d_am_val_m, d_am_idx_m, 248320);
-                q4_topk32_m_final_kernel<<<M_VER, 32, 0, stream>>>(d_am_val_m, d_am_idx_m, d_top_val_m, d_top_idx_m, d_best_ids_m);
+                q4_argmax_m_final_kernel<<<M_VER, 1, 0, stream>>>(d_am_val_m, d_am_idx_m, d_best_ids_m, 256);
             }, 10);
             v_sh = time_ms([&]() {
                 for (int i = 0; i < 40; ++i) {
@@ -1946,6 +1985,22 @@ struct GraphedQwen4Runner {
         return best;
     }
 
+    // A warm-up never consumes a prediction. Save only K/V from the verified
+    // hidden row and the next embedding, without running attention, MoE or head.
+    void warm_kv(const float* hidden, const uint16_t* next, cudaMemcpyKind kind) {
+        cudaMemcpyAsync(d_mtp_X, hidden, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(base.d_emb_bf16, next, 2048 * sizeof(uint16_t), kind, stream);
+        cudaGraphLaunch(ex_mtp_kv, stream);
+        ++mtp_pos;
+    }
+
+    void commit_full_round() {
+        // The drafts populated P-1 and P. A three-token commit resumes at P+2,
+        // so complete P+1 from verified X[1] and the accepted token at P+2.
+        warm_kv(d_X_m + 8192, d_emb_m + 2 * 2048, cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(base.d_X, d_X_m + 2 * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    }
+
     // Fast batched M_VER prefill chunk (supports image_pad embeddings!)
     int32_t prefill_mver(const int32_t toks[M_VER], const int32_t next_toks_for_mtp[M_VER], int n_mtp_warm, size_t& img_cursor) {
         int64_t t2 = base.hist_t2, t1 = base.hist_t1;
@@ -1960,132 +2015,91 @@ struct GraphedQwen4Runner {
         base.hist_t2 = t2; base.hist_t1 = t1;
         cudaMemcpyAsync(d_emb_m, h_emb_m_pin, M_VER * 2048 * 2, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_ple_m, h_ple_m_pin, M_VER * 2048 * 4, cudaMemcpyHostToDevice, stream);
-        cudaGraphLaunch(ex_verify5, stream);
-        cudaMemcpyAsync(h_best_m_pin, d_best_ids_m, M_VER * 4, cudaMemcpyDeviceToHost, stream);
+        const bool final = n_mtp_warm < M_VER;
+        cudaGraphLaunch(final ? ex_verify5 : ex_tail, stream);
+        if (final) cudaMemcpyAsync(h_best_m_pin, d_best_ids_m, M_VER * 4, cudaMemcpyDeviceToHost, stream);
         int pos0 = base.pos;
         base.pos += M_VER;
         cudaMemcpyAsync(d_pos, &base.pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(base.d_X, d_X_m + (size_t)(M_VER - 1) * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        mtp_pos = pos0;
+        cudaMemcpyAsync(d_mtp_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         for (int m = 0; m < n_mtp_warm; ++m) {
-            cudaMemcpyAsync(d_mtp_X, d_X_m + (size_t)m * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-            mtp_pos = pos0 + m;
-            cudaMemcpyAsync(d_mtp_pos, &mtp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            const uint16_t* nxt_row = (m + 1 < M_VER) ? rows[m + 1] : (embd_host + (size_t)next_toks_for_mtp[m] * 2048);
-            cudaMemcpyAsync(base.d_emb_bf16, nxt_row, 2048 * 2, cudaMemcpyHostToDevice, stream);
-            cudaGraphLaunch(ex_mtp_step, stream);
-            ++mtp_pos;
+            size_t peek = img_cursor;
+            const uint16_t* next = m + 1 < M_VER ? rows[m + 1] : get_emb_row(next_toks_for_mtp[m], peek);
+            warm_kv(d_X_m + (size_t)m * 8192, next, cudaMemcpyHostToDevice);
         }
         cudaStreamSynchronize(stream);
-        return h_best_m_pin[M_VER - 1];
+        return final ? h_best_m_pin[M_VER - 1] : -1;
     }
 
-    // Helper: apply presence_penalty + recent-window repetition_penalty + top_k + top_p over top-32 logits
-    void compute_topp_probs(
-        const float raw_vals[32], const int32_t raw_ids[32],
-        float temp, float top_p, int top_k, float rep_pen, float pres_pen,
-        const std::vector<uint8_t>& seen, const std::vector<int32_t>& recent,
-        const int32_t* extra_toks, int n_extra,
-        float probs[32], int32_t out_ids[32], int& n_keep)
-    {
-        float adj[32];
-        int order[32];
-        const bool use_pres = (pres_pen > 1e-4f);
-        const bool use_rep  = (rep_pen > 1.0001f);
-        const int rec_start = std::max(0, (int)recent.size() - 128);
-
-        for (int i = 0; i < 32; ++i) {
-            int32_t id = raw_ids[i];
-            float v = raw_vals[i];
-            if (use_pres || use_rep) {
-                bool is_seen = (id >= 0 && id < (int32_t)seen.size() && seen[id] != 0);
-                bool is_rec  = false;
-                if (use_rep) {
-                    for (int j = rec_start; j < (int)recent.size(); ++j) {
-                        if (recent[j] == id) { is_rec = true; break; }
-                    }
-                }
-                for (int e = 0; e < n_extra; ++e) {
-                    if (extra_toks[e] == id) { is_seen = true; is_rec = true; }
-                }
-                if (use_pres && is_seen) v -= pres_pen;
-                if (use_rep && is_rec)   v = (v > 0.0f) ? (v / rep_pen) : (v * rep_pen);
-            }
-            adj[i] = v;
-            order[i] = i;
-        }
-        if (use_pres || use_rep) {
-            std::sort(order, order + 32, [&](int a, int b) { return adj[a] > adj[b]; });
-        }
-
-        int k_lim = (top_k > 0 && top_k < 32) ? top_k : 32;
-        if (temp <= 1e-4f) {
-            out_ids[0] = raw_ids[order[0]];
-            probs[0]   = 1.0f;
-            n_keep     = 1;
+    void queue_candidates(const float* logits, int rows, int top_k) {
+        if (top_k <= 0 || top_k > 32) {
+            // Unbounded nucleus or explicitly wide K: never silently cap it to 32.
+            wide_logits.resize(rows * kVocab);
+            wide_order.resize(kVocab);
+            cudaMemcpyAsync(wide_logits.data(), logits, wide_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
             return;
         }
-        float inv_t = 1.0f / temp;
-        float mx = adj[order[0]];
-        float sum = 0.0f;
-        for (int i = 0; i < k_lim; ++i) {
-            out_ids[i] = raw_ids[order[i]];
-            probs[i]   = std::exp((adj[order[i]] - mx) * inv_t);
-            sum += probs[i];
-        }
-        float inv_s = 1.0f / (sum + 1e-12f);
-        float cum = 0.0f;
-        n_keep = 0;
-        for (int i = 0; i < k_lim; ++i) {
-            probs[i] *= inv_s;
-            cum += probs[i];
-            ++n_keep;
-            if (cum >= top_p) break;
-        }
-        float renorm = 1.0f / (cum + 1e-12f);
-        for (int i = 0; i < n_keep; ++i) probs[i] *= renorm;
+        q4_top32_tiles<<<dim3(kSampleTiles, rows), 256, 0, stream>>>(logits, d_tile_val, d_tile_id);
+        q4_top32_merge<<<rows, 256, 0, stream>>>(d_tile_val, d_tile_id, d_top_val_m, d_top_idx_m);
+        cudaMemcpyAsync(h_top_val_pin, d_top_val_m, rows * 32 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_top_idx_pin, d_top_idx_m, rows * 32 * sizeof(int), cudaMemcpyDeviceToHost, stream);
     }
 
-    int32_t sample_from_probs(const float probs[32], const int32_t ids[32], int n_keep,
-                              int32_t exclude1 = -1, int32_t exclude2 = -1) {
-        float total = 0.0f;
-        for (int i = 0; i < n_keep; ++i)
-            if (ids[i] != exclude1 && ids[i] != exclude2) total += probs[i];
-        if (total <= 1e-12f) return ids[0];
-        std::uniform_real_distribution<float> dist(0.0f, total);
-        float r = dist(rng);
-        float acc = 0.0f;
-        for (int i = 0; i < n_keep; ++i) {
-            if (ids[i] == exclude1 || ids[i] == exclude2) continue;
-            acc += probs[i];
-            if (r <= acc) return ids[i];
+    int sample_row(int row, float temp, float top_p, int top_k) {
+        int k = top_k > 0 ? std::min(top_k, kVocab) : kVocab;
+        const bool wide = k > 32;
+        float* values = wide ? wide_logits.data() + row * kVocab : h_top_val_pin + row * 32;
+        int* ids = wide ? wide_order.data() : h_top_idx_pin + row * 32;
+        if (wide) {
+            std::iota(ids, ids + kVocab, 0);
+            auto higher = [&](int a, int b) {
+                return values[a] == values[b] ? a < b : values[a] > values[b];
+            };
+            if (k == kVocab) std::sort(ids, ids + k, higher);
+            else std::partial_sort(ids, ids + k, ids + kVocab, higher);
         }
-        for (int i = n_keep - 1; i >= 0; --i)
-            if (ids[i] != exclude1 && ids[i] != exclude2) return ids[i];
-        return ids[0];
+        if (k == 1 || temp <= 1e-4f) return ids[0];
+        auto value = [&](int i) -> float& { return values[wide ? ids[i] : i]; };
+        const float mx = value(0);
+        double total = 0;
+        for (int i = 0; i < k; ++i) {
+            value(i) = std::exp((value(i) - mx) / temp);
+            total += value(i);
+        }
+        double mass = 0;
+        int keep = 0;
+        do { mass += value(keep++); } while (keep < k && mass < top_p * total);
+        double draw = std::uniform_real_distribution<double>(0, mass)(rng);
+        for (int i = 0; i < keep; ++i) if ((draw -= value(i)) < 0) return ids[i];
+        return ids[keep - 1];
     }
 
     // SINGLE-SYNC HIGH-OCCUPANCY M=3 SPECULATIVE ROUND (async backup || 2 MTP drafts + 256-blk split-K verify3!)
     // Supports exact lossless speculative rejection sampling with temperature, top_p, top_k, rep_pen, pres_pen!
     int spec_round_m3(
         int32_t tok0, float temp, float top_p, int top_k, float rep_pen, float pres_pen,
-        const std::vector<uint8_t>& gen_seen, const std::vector<int32_t>& gen_toks,
+        int generated, int remaining,
         int32_t out_accepted[M_VER], int32_t& out_next_tok)
     {
         const int pos_start = base.pos;
         const int64_t h2_0 = base.hist_t2, h1_0 = base.hist_t1;
         int64_t hist_pair[2] = {h2_0, h1_0};
-        const bool need_top32 = (temp > 1e-4f || pres_pen > 1e-4f || rep_pen > 1.0001f);
+        const bool penalize = pres_pen != 0 || rep_pen != 1;
+        const bool sample = (temp > 1e-4f && top_k != 1) || penalize;
+        const int k = temp > 1e-4f ? top_k : 1;
 
         cudaMemcpyAsync(d_round_toks, &tok0, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_ple_hist, hist_pair, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream);
 
         cudaGraphLaunch(ex_round3, stream);
         cudaMemcpyAsync(h_round_toks_pin, d_round_toks, M_VER * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(h_best_m_pin,     d_best_ids_m, M_VER * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        if (need_top32) {
-            cudaMemcpyAsync(h_top_val_pin, d_top_val_m, M_VER * 32 * sizeof(float),   cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(h_top_idx_pin, d_top_idx_m, M_VER * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        }
+        if (penalize)
+            q4_penalize<<<dim3((kVocab + 255) / 256, M_VER), 256, 0, stream>>>(d_logits_m, d_last, d_round_toks, generated, rep_pen, pres_pen);
+        const int needed = std::min(M_VER, remaining - 1);
+        if (sample) queue_candidates(d_logits_m, needed, k);
+        else cudaMemcpyAsync(h_best_m_pin, d_best_ids_m, M_VER * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
 
         int32_t toks[M_VER];
@@ -2093,45 +2107,19 @@ struct GraphedQwen4Runner {
         out_accepted[0] = toks[0];
         int n_acc = 1;
 
-        if (!need_top32) {
-            for (int m = 0; m < M_VER - 1; ++m) {
-                if (h_best_m_pin[m] == toks[m + 1]) out_accepted[n_acc++] = toks[m + 1];
-                else break;
-            }
-            out_next_tok = h_best_m_pin[n_acc - 1];
-        } else {
-            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
-            bool rejected = false;
-            for (int m = 0; m < M_VER - 1; ++m) {
-                float probs[32]; int32_t ids[32]; int n_keep = 0;
-                compute_topp_probs(h_top_val_pin + m * 32, h_top_idx_pin + m * 32,
-                                   temp, top_p, top_k, rep_pen, pres_pen,
-                                   gen_seen, gen_toks, toks, m + 1,
-                                   probs, ids, n_keep);
-                int32_t draft_tok = toks[m + 1];
-                float p_draft = 0.0f;
-                for (int i = 0; i < n_keep; ++i) if (ids[i] == draft_tok) { p_draft = probs[i]; break; }
-                if (u01(rng) < p_draft) {
-                    out_accepted[n_acc++] = draft_tok;
-                } else {
-                    out_next_tok = sample_from_probs(probs, ids, n_keep, draft_tok);
-                    rejected = true;
-                    break;
-                }
-            }
-            if (!rejected) {
-                float probs[32]; int32_t ids[32]; int n_keep = 0;
-                compute_topp_probs(h_top_val_pin + (M_VER - 1) * 32, h_top_idx_pin + (M_VER - 1) * 32,
-                                   temp, top_p, top_k, rep_pen, pres_pen,
-                                   gen_seen, gen_toks, toks, M_VER,
-                                   probs, ids, n_keep);
-                out_next_tok = sample_from_probs(probs, ids, n_keep);
-            }
+        // The drafter is greedy (a point mass). Drawing once from the target
+        // and accepting iff equal is exactly rejection sampling for that draft.
+        for (int m = 0; m < needed; ++m) {
+            out_next_tok = sample ? sample_row(m, temp, top_p, k) : h_best_m_pin[m];
+            if (m + 1 == M_VER || out_next_tok != toks[m + 1]) break;
+            out_accepted[n_acc++] = out_next_tok;
+            if (out_next_tok == 248044 || out_next_tok == 248046) break;
         }
+        if (penalize) q4_commit_history<<<1, 1, 0, stream>>>(d_last, d_round_toks, generated, n_acc);
 
         if      (n_acc == 1) cudaGraphLaunch(ex_rb1, stream);
         else if (n_acc == 2) cudaGraphLaunch(ex_rb2, stream);
-        else                 cudaMemcpyAsync(base.d_X, d_X_m + (size_t)(M_VER - 1) * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        else                 commit_full_round();
 
         base.pos = pos_start + n_acc;
         cudaMemcpyAsync(d_pos, &base.pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
@@ -2187,7 +2175,7 @@ struct GraphedQwen4Runner {
         // 4. Pre-captured rollback (or just copy last d_X_m if n_acc == 3!)
         if (n_acc == 1)      cudaGraphLaunch(ex_rb1, stream);
         else if (n_acc == 2) cudaGraphLaunch(ex_rb2, stream);
-        else                 cudaMemcpyAsync(base.d_X, d_X_m + 2 * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        else                 commit_full_round();
 
         // 5. Advance exact pos & PLE history by n_acc
         base.pos = pos_start + n_acc;
@@ -2395,8 +2383,12 @@ int main(int argc, char** argv) {
             int32_t id;
             while (iss >> id) prompt.push_back(id);
             if (prompt.empty()) { std::printf("DONE 0 0.0\n"); std::fflush(stdout); continue; }
+            if (prompt.size() > (size_t)runner.base.max_seq || max_new <= 0) {
+                std::printf("DONE 0 0.0\n"); std::fflush(stdout); continue;
+            }
 
             int32_t next_tok = -1;
+            const float* final_logits = runner.base.d_logits;
             size_t img_rows_done = 0;
             size_t pi = runner.try_restore_prefix(prompt, img_rows_done);
             bool had_images = !runner.pending_img_embs.empty();
@@ -2409,10 +2401,11 @@ int main(int argc, char** argv) {
             size_t img_cursor = img_rows_done;
             size_t last_pad = 0; bool any_pad = false;
             for (size_t q = 0; q < prompt.size(); ++q) if (prompt[q] == 248056) { last_pad = q; any_pad = true; }
-            // Fast M_PRE = 32 async GPU-driven batched prefill for bulk prompt (leaves last <= 64 tokens for MTP warm-up!)
+            // Leave three verification chunks for the prefix snapshot and final prediction.
             bool saved_prefill_snap = false;
             if (runner.has_mtp && runner.ex_prefill8 != nullptr) {
-                size_t bulk_end = (prompt.size() > 18) ? (prompt.size() - 18) : 0;
+                const size_t initial = pi;
+                size_t bulk_end = (prompt.size() > 9) ? (prompt.size() - 9) : 0;
                 // Image rows need per-token embedding substitution: run them through the m8 path first,
                 // then hand the remaining pure-text bulk to the fast GPU-driven prefill.
                 if (had_images && any_pad && pi <= last_pad) {
@@ -2443,7 +2436,26 @@ int main(int argc, char** argv) {
                         pi += runner.M_PRE;
                     }
                 }
-                if (pi > (size_t)runner.mtp_min_pos) runner.set_mtp_min_pos((int)pi);
+                int last_rows = pi > initial ? runner.M_PRE : 0;
+                if (bulk_end >= pi + 13) {
+                    last_rows = (int)(bulk_end - pi);
+                    runner.prefill_m8(&prompt[pi], img_cursor, last_rows);
+                    pi = bulk_end;
+                }
+                // The last bulk graph still has the verified hidden rows in d_X_m.
+                int warm = std::min(last_rows, 16);
+                int first = (int)pi - warm;
+                runner.set_mtp_min_pos(first);
+                if (warm) {
+                    runner.mtp_pos = first;
+                    cudaMemcpyAsync(runner.d_mtp_pos, &first, sizeof(first), cudaMemcpyHostToDevice, runner.stream);
+                    for (int m = last_rows - warm; m < last_rows; ++m) {
+                        size_t peek = img_cursor;
+                        bool last = (m + 1 == last_rows);
+                        auto next = last ? runner.get_emb_row(prompt[pi], peek) : runner.d_emb_m + (m + 1) * 2048;
+                        runner.warm_kv(runner.d_X_m + m * 8192, next, last ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice);
+                    }
+                }
                 // Save prefix snapshot right BEFORE the final <|im_start|>assistant\n<think>\n\n</think>\n\n tail!
                 size_t snap_cut = (prompt.size() > 8) ? (prompt.size() - 8) : 0;
                 while (pi + runner.M_VER <= prompt.size()) {
@@ -2460,6 +2472,8 @@ int main(int argc, char** argv) {
                     int n_warm = (pi + runner.M_VER < prompt.size()) ? runner.M_VER : (runner.M_VER - 1);
                     next_tok = runner.prefill_mver(chunk, mtp_next, n_warm, img_cursor);
                     pi += runner.M_VER;
+                    if (pi == prompt.size())
+                        final_logits = runner.d_logits_m + (runner.M_VER - 1) * ember::qwen4::kVocab;
                     if (runner.base.pos > runner.peak_pos_since_reset) runner.peak_pos_since_reset = runner.base.pos;
                 }
             }
@@ -2468,14 +2482,24 @@ int main(int argc, char** argv) {
                 next_tok = runner.step_token(prompt[pi], pi + 1 == prompt.size(), erow);
                 if (runner.base.pos > runner.peak_pos_since_reset) runner.peak_pos_since_reset = runner.base.pos;
                 if (runner.has_mtp && pi + 1 < prompt.size()) {
-                    runner.mtp_draft_step(prompt[pi + 1], true, (int)pi);
+                    int pos = (int)pi;
+                    cudaMemcpyAsync(runner.d_mtp_pos, &pos, sizeof(pos), cudaMemcpyHostToDevice, runner.stream);
+                    size_t peek = img_cursor;
+                    runner.warm_kv(runner.base.d_X, runner.get_emb_row(prompt[pi + 1], peek), cudaMemcpyHostToDevice);
                 }
             }
             if (!saved_prefill_snap && prompt.size() >= 64) {
                 runner.save_snapshot(runner.snap_prefill, prompt);
             }
+            const bool penalties = pres_pen != 0 || rep_pen != 1;
+            const bool stochastic = temp > 1e-4f && top_k != 1;
+            if (penalties) cudaMemsetAsync(runner.d_last, 0xff, ember::qwen4::kVocab * sizeof(int), runner.stream);
+            if (stochastic) {
+                runner.queue_candidates(final_logits, 1, top_k);
+                cudaStreamSynchronize(runner.stream);
+                next_tok = runner.sample_row(0, temp, top_p, top_k);
+            }
             std::vector<int32_t> executed_tokens = prompt;
-            std::vector<uint8_t> gen_seen(248320, 0);
             std::vector<int32_t> gen_toks;
             gen_toks.reserve(std::min(max_new, 16384));
             auto has_deathloop = [&]() -> int {
@@ -2506,15 +2530,21 @@ int main(int argc, char** argv) {
                 // SINGLE-SYNC SPECULATIVE DECODING (ex_round3: draft2 + GPU PLE + verify3 in 1 sync!)
                 while (n_gen < max_new) {
                     if (next_tok == 248044 || next_tok == 248046) break;
-                    if (n_gen + 1 >= max_new || runner.base.pos >= runner.base.max_seq - runner.M_VER - 1) {
+                    // The first target token is already known. Don't hold it
+                    // behind two MTP calls and a 40-layer verification pass.
+                    if (n_gen == 0) {
                         std::printf("T %d\n", next_tok);
+                        std::fflush(stdout);
+                    }
+                    if (n_gen + 1 >= max_new || runner.base.pos >= runner.base.max_seq - runner.M_VER - 1) {
+                        if (n_gen != 0) std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
                         ++n_gen;
                         break;
                     }
                     int32_t acc[runner.M_VER];
                     int32_t bonus_tok = 0;
-                    int n_acc = runner.spec_round_m3(next_tok, temp, top_p, top_k, rep_pen, pres_pen, gen_seen, gen_toks, acc, bonus_tok);
+                    int n_acc = runner.spec_round_m3(next_tok, temp, top_p, top_k, rep_pen, pres_pen, n_gen, max_new - n_gen, acc, bonus_tok);
                     if (runner.base.pos > runner.peak_pos_since_reset) runner.peak_pos_since_reset = runner.base.pos;
                     for (int k = 0; k < n_acc; ++k) executed_tokens.push_back(acc[k]);
                     ++n_rounds;
@@ -2524,8 +2554,7 @@ int main(int argc, char** argv) {
                     for (int k = 0; k < n_acc && n_gen < max_new; ++k) {
                         int32_t t = acc[k];
                         if (t == 248044 || t == 248046) { hit_eos = true; break; }
-                        std::printf("T %d\n", t);
-                        if (t >= 0 && t < (int32_t)gen_seen.size()) gen_seen[t] = 1;
+                        if (n_gen != 0) std::printf("T %d\n", t);
                         gen_toks.push_back(t);
                         ++n_gen;
                     }
@@ -2540,7 +2569,7 @@ int main(int argc, char** argv) {
                     }
                     next_tok = bonus_tok;
                 }
-            } else if (runner.has_mtp) {
+            } else if (runner.has_mtp && !stochastic && !penalties) {
                 // MTP SPECULATIVE DECODING (K=2 drafts, M=3 verify — optimal for 97.5% step-1 MTP, 100% BIT-EXACT!)
                 while (n_gen < max_new) {
                     if (next_tok == 248044 || next_tok == 248046) break;
@@ -2581,9 +2610,23 @@ int main(int argc, char** argv) {
                     std::printf("T %d\n", next_tok);
                     std::fflush(stdout);
                     ++n_gen;
-                    if (runner.base.pos >= runner.base.max_seq - 1) break;
+                    if (n_gen == max_new || runner.base.pos >= runner.base.max_seq - 1) break;
                     executed_tokens.push_back(next_tok);
+                    int32_t prev = next_tok;
                     next_tok = runner.step_token(next_tok, true);
+                    if (penalties) {
+                        using namespace ember::qwen4;
+                        cudaMemcpyAsync(runner.d_best_id, &prev, sizeof(prev), cudaMemcpyHostToDevice, runner.stream);
+                        q4_penalize<<<(kVocab + 255) / 256, 256, 0, runner.stream>>>(
+                            runner.base.d_logits, runner.d_last, runner.d_best_id, n_gen - 1, rep_pen, pres_pen);
+                        q4_commit_history<<<1, 1, 0, runner.stream>>>(runner.d_last, runner.d_best_id, n_gen - 1, 1);
+                    }
+                    if (penalties || stochastic) {
+                        int k = stochastic ? top_k : 1;
+                        runner.queue_candidates(runner.base.d_logits, 1, k);
+                        cudaStreamSynchronize(runner.stream);
+                        next_tok = runner.sample_row(0, temp, top_p, k);
+                    }
                     if (runner.base.pos > runner.peak_pos_since_reset) runner.peak_pos_since_reset = runner.base.pos;
                 }
             }

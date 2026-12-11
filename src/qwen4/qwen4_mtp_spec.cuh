@@ -11,6 +11,8 @@
 //   6. mtp.hyper_connection_mixer -> mtp_h[2048] -> shared lm_head -> argmax draft token!
 
 #include "qwen4_fast_ops.cuh"
+#include <cub/block/block_radix_sort.cuh>
+#include <math_constants.h>
 
 namespace ember::qwen4 {
 
@@ -586,14 +588,15 @@ __global__ void q4_splitk_reduce_rot_out_m_f16svh_kernel(
     }
 }
 
-// Multi-token GDN conv1d + SiLU (also saves raw qkv_f16 and post-SiLU qkv_f16 for exact rollback!)
+// Keep both replay streams at the same precision as the recurrent update.
 template <int M>
 __global__ void q4_gdn_conv1d_silu_m_kernel(
     float* __restrict__          conv_state,    // [8192, 4]
     const uint16_t* __restrict__ conv_w_bf16,   // [8192, 4]
     float* __restrict__          qkv_m,         // [M, 8192] in/out
-    half* __restrict__           replay_raw_qkv,// [M, 8192] raw pre-conv for conv rollback
-    half* __restrict__           replay_qkv     // [M, 8192] post-SiLU for GDN S replay
+    float* __restrict__          replay_raw_qkv,
+    float* __restrict__          replay_qkv,
+    const int* valid_rows = nullptr
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 8192) return;
@@ -601,15 +604,15 @@ __global__ void q4_gdn_conv1d_silu_m_kernel(
     float s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
     const uint16_t* w = conv_w_bf16 + c * 4;
     float w0 = bf16_val(w[0]), w1 = bf16_val(w[1]), w2 = bf16_val(w[2]), w3 = bf16_val(w[3]);
-    #pragma unroll
-    for (int m = 0; m < M; ++m) {
+    const int rows = valid_rows ? *valid_rows : M;
+    for (int m = 0; m < rows; ++m) {
         float x = qkv_m[(size_t)m * 8192 + c];
-        if (replay_raw_qkv) replay_raw_qkv[(size_t)m * 8192 + c] = __float2half_rn(x);
+        if (replay_raw_qkv) replay_raw_qkv[(size_t)m * 8192 + c] = x;
         s0 = s1; s1 = s2; s2 = s3; s3 = x;
         float acc = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         float y = acc / (1.0f + expf(-acc));
         qkv_m[(size_t)m * 8192 + c] = y;
-        if (replay_qkv) replay_qkv[(size_t)m * 8192 + c] = __float2half_rn(y);
+        if (replay_qkv) replay_qkv[(size_t)m * 8192 + c] = y;
     }
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
 }
@@ -750,7 +753,7 @@ void q4_gdn_step_m_strided_kernel(
 __global__ __launch_bounds__(128)
 void q4_gdn_replay_all30_kernel(
     float* __restrict__       S_all,         // [30, 32, 128, 128] (already restored from bak)
-    const half* __restrict__  replay_qkv_all,// [30, M_MAX, 8192]
+    const float* __restrict__ replay_qkv_all,// [30, M_MAX, 8192]
     const float* __restrict__ replay_gl_all, // [30, M_MAX, 32]
     const float* __restrict__ replay_bt_all, // [30, M_MAX, 32]
     int M_MAX, int n_steps) {
@@ -770,9 +773,8 @@ void q4_gdn_replay_all30_kernel(
     float4 sr1 = *reinterpret_cast<const float4*>(s_row1);
 
     for (int m = 0; m < n_steps; ++m) {
-        const half* base_qkv = replay_qkv_all + ((size_t)gi * M_MAX + m) * 8192;
-        const half* kp = base_qkv + 2048 + hk * 128 + dk0;
-        float4 kv = make_float4(__half2float(kp[0]), __half2float(kp[1]), __half2float(kp[2]), __half2float(kp[3]));
+        const float* base_qkv = replay_qkv_all + ((size_t)gi * M_MAX + m) * 8192;
+        float4 kv = *reinterpret_cast<const float4*>(base_qkv + 2048 + hk * 128 + dk0);
         float k_sq = kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, off);
@@ -781,8 +783,8 @@ void q4_gdn_replay_all30_kernel(
 
         const float decay = expf(replay_gl_all[((size_t)gi * M_MAX + m) * 32 + hv]);
         const float bval  = replay_bt_all[((size_t)gi * M_MAX + m) * 32 + hv];
-        const float v0    = __half2float(base_qkv[4096 + hv * 128 + dv0]);
-        const float v1    = __half2float(base_qkv[4096 + hv * 128 + dv1]);
+        const float v0    = base_qkv[4096 + hv * 128 + dv0];
+        const float v1    = base_qkv[4096 + hv * 128 + dv1];
 
         sr0.x *= decay; sr0.y *= decay; sr0.z *= decay; sr0.w *= decay;
         sr1.x *= decay; sr1.y *= decay; sr1.z *= decay; sr1.w *= decay;
@@ -808,7 +810,7 @@ void q4_gdn_replay_all30_kernel(
 // All-30-layers GDN conv_state rollback replay (<0.02 ms!)
 __global__ void q4_gdn_conv_replay_all30_kernel(
     float* __restrict__      conv_all,      // [30, 8192, 4] (restored from bak)
-    const half* __restrict__ raw_qkv_all,   // [30, M_MAX, 8192]
+    const float* __restrict__ raw_qkv_all,  // [30, M_MAX, 8192]
     int M_MAX, int n_steps) {
     int gi = blockIdx.y;
     int c  = blockIdx.x * blockDim.x + threadIdx.x;
@@ -817,7 +819,7 @@ __global__ void q4_gdn_conv_replay_all30_kernel(
     float s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
     for (int m = 0; m < n_steps; ++m) {
         s0 = s1; s1 = s2; s2 = s3;
-        s3 = __half2float(raw_qkv_all[((size_t)gi * M_MAX + m) * 8192 + c]);
+        s3 = raw_qkv_all[((size_t)gi * M_MAX + m) * 8192 + c];
     }
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
 }
@@ -1779,7 +1781,7 @@ __device__ __forceinline__ void q4_moe16_gu_dedup_mma_m_kernel_kb(
     float* __restrict__                 y_u8_m,
     float (&s_out)[M][128]) {  // [M, 8, 512]
     using namespace ember::exl3;
-    constexpr int MAX_U    = M * 8;
+    const int MAX_U = gridDim.z / 2;
     constexpr int tile_u32 = K_BITS * 8 + (HALF ? 4 : 0);
     const int is_up = (blockIdx.z >= MAX_U) ? 1 : 0;
     const int u     = is_up ? (blockIdx.z - MAX_U) : blockIdx.z;
@@ -1789,15 +1791,6 @@ __device__ __forceinline__ void q4_moe16_gu_dedup_mma_m_kernel_kb(
     const int cnt = u_cnt[u];
     const uint32_t* trellis = is_up ? u_tr_tbl[eid]  : g_tr_tbl[eid];
     const half*     svh     = is_up ? u_svh_tbl[eid] : g_svh_tbl[eid];
-
-    int flat_ms[M];
-    int flat_in[M];
-    #pragma unroll
-    for (int k = 0; k < M; ++k) {
-        int fm = (k < cnt) ? u_flat[u * M + k] : 0;
-        flat_ms[k] = fm;
-        flat_in[k] = (fm >> 3) * 16 + (is_up ? 8 : 0) + (fm & 7);
-    }
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1809,7 +1802,11 @@ __device__ __forceinline__ void q4_moe16_gu_dedup_mma_m_kernel_kb(
     const int tid4    = lane & 3;
     const int t_off   = lane << 3;
 
-    const half* x_ptr_g = (group < cnt) ? (x_rot_16m + (size_t)flat_in[group] * 2048) : nullptr;
+    // Each lane consumes a single route. Avoid indexing thread-local arrays
+    // with dynamic indices (spills in the mixed-bpw specializations).
+    int fm = group < cnt ? u_flat[u * M + group] : 0;
+    int input = (fm >> 3) * 16 + is_up * 8 + (fm & 7);
+    const half* x_ptr_g = (group < cnt) ? (x_rot_16m + (size_t)input * 2048) : nullptr;
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     const size_t tile_stride = (size_t)tiles_n * tile_u32;
@@ -1849,7 +1846,7 @@ __device__ __forceinline__ void q4_moe16_gu_dedup_mma_m_kernel_kb(
         #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = s_out[warp][lane * 4 + i];
         warp_hadamard_128(v);
-        float* y_ptr = (is_up ? y_u8_m : y_g8_m) + (size_t)flat_ms[warp] * 512 + col_base;
+        float* y_ptr = (is_up ? y_u8_m : y_g8_m) + (size_t)u_flat[u * M + warp] * 512 + col_base;
         #pragma unroll
         for (int i = 0; i < 4; ++i) y_ptr[i] = v[i] * __half2float(svh[col_base + i]);
     }
@@ -1873,7 +1870,10 @@ void q4_moe16_gu_dedup_mma_m_kernel(
     const uint8_t* __restrict__ k_tbl) {
     __shared__ float s_out[M][128];
     if (k_tbl == nullptr) { q4_moe16_gu_dedup_mma_m_kernel_kb<K_BITS, HALF, M>(x_rot_16m, g_tr_tbl, g_svh_tbl, u_tr_tbl, u_svh_tbl, u_eid, u_cnt, u_flat, d_n_unique, y_g8_m, y_u8_m, s_out); return; }
-    const int up_ = (blockIdx.z >= M * 8) ? 1 : 0; const int u_ = up_ ? (blockIdx.z - M * 8) : blockIdx.z; if (u_ >= *d_n_unique) return; const int eid_ = u_eid[u_]; const int proj_ = up_;
+    const int proj_ = blockIdx.z >= gridDim.z / 2;
+    const int u_ = blockIdx.z - proj_ * (gridDim.z / 2);
+    if (u_ >= *d_n_unique) return;
+    const int eid_ = u_eid[u_];
     switch (k_tbl[proj_ * 256 + eid_]) {
         case 4:  q4_moe16_gu_dedup_mma_m_kernel_kb<2, false, M>(x_rot_16m, g_tr_tbl, g_svh_tbl, u_tr_tbl, u_svh_tbl, u_eid, u_cnt, u_flat, d_n_unique, y_g8_m, y_u8_m, s_out); break;
         case 5:  q4_moe16_gu_dedup_mma_m_kernel_kb<2, true,  M>(x_rot_16m, g_tr_tbl, g_svh_tbl, u_tr_tbl, u_svh_tbl, u_eid, u_cnt, u_flat, d_n_unique, y_g8_m, y_u8_m, s_out); break;
@@ -1908,10 +1908,6 @@ __device__ __forceinline__ void q4_moe8_down_dedup_mma_m_kernel_kb(
     const uint32_t* trellis = tr_tbl[eid];
     const half*     svh     = svh_tbl[eid];
 
-    int flat_ms[M];
-    #pragma unroll
-    for (int k = 0; k < M; ++k) flat_ms[k] = (k < cnt) ? u_flat[u * M + k] : 0;
-
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1922,7 +1918,7 @@ __device__ __forceinline__ void q4_moe8_down_dedup_mma_m_kernel_kb(
     const int tid4    = lane & 3;
     const int t_off   = lane << 3;
 
-    const half* x_ptr_g = (group < cnt) ? (x_rot_8m + (size_t)flat_ms[group] * 512) : nullptr;
+    const half* x_ptr_g = (group < cnt) ? (x_rot_8m + (size_t)u_flat[u * M + group] * 512) : nullptr;
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     const size_t tile_stride = (size_t)tiles_n * tile_u32;
@@ -1962,7 +1958,7 @@ __device__ __forceinline__ void q4_moe8_down_dedup_mma_m_kernel_kb(
         #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = s_out[warp][lane * 4 + i];
         warp_hadamard_128(v);
-        float* y_ptr = y8_m + (size_t)flat_ms[warp] * 2048 + col_base;
+        float* y_ptr = y8_m + (size_t)u_flat[u * M + warp] * 2048 + col_base;
         #pragma unroll
         for (int i = 0; i < 4; ++i) y_ptr[i] = v[i] * __half2float(svh[col_base + i]);
     }
@@ -2304,20 +2300,21 @@ __global__ void q4_router_topk_dedup_m_kernel(
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        constexpr int MAX_U = M * 8;
-        int nu = 0;
-        int32_t eids[MAX_U], cnts[MAX_U];
-        for (int f = 0; f < MAX_U; ++f) {
-            int eid = s_ids[f] & 255;
-            int found = -1;
-            for (int u = 0; u < nu; ++u) if (eids[u] == eid) { found = u; break; }
-            if (found < 0) { found = nu++; eids[found] = eid; cnts[found] = 0; }
-            int c = cnts[found];
-            if (c < M) { u_flat[found * M + c] = f; cnts[found] = c + 1; }
+    static_assert(M * 8 <= 32);
+    if (m == 0) {
+        int eid = lane < M * 8 ? s_ids[lane] : -1;
+        unsigned peers = __match_any_sync(0xffffffffu, eid);
+        int first = __ffs(peers) - 1;
+        unsigned leaders = __ballot_sync(0xffffffffu, lane < M * 8 && lane == first);
+        if (!lane) *n_unique = __popc(leaders);
+        if (lane < M * 8) {
+            int slot = __popc(leaders & ((1u << first) - 1));
+            if (lane == first) {
+                u_eid[slot] = eid;
+                u_cnt[slot] = __popc(peers);
+            }
+            u_flat[slot * M + __popc(peers & ((1u << lane) - 1))] = lane;
         }
-        for (int u = 0; u < nu; ++u) { u_eid[u] = eids[u]; u_cnt[u] = cnts[u]; }
-        *n_unique = nu;
     }
 }
 
@@ -2414,50 +2411,73 @@ __global__ void q4_gather_emb_m_kernel(
     }
 }
 
-// Fast GPU Top-32 extraction per token for real temperature + top-p speculative rejection sampling!
-// Stage 1: Grid = dim3(64, M), Block = 256 -> each block finds top-1 (64 candidates/token -> top-32 exact!)
-// Even better: each block finds top-4 via 4 warp reductions -> 64*4 = 256 candidates -> Stage 2 picks exact top-32!
-// Actually, 256 blocks x top-1 = 256 candidates covers top-32 with >99.99% probability (or 32 iterations in stage 2)!
-__global__ void q4_topk32_m_final_kernel(
-    const float* __restrict__   blk_val_m, // [M, 256] (already produced by q4_argmax_m_block_kernel!)
-    const int32_t* __restrict__ blk_idx_m, // [M, 256]
-    float* __restrict__         top_val_m, // [M, 32]
-    int32_t* __restrict__       top_idx_m, // [M, 32]
-    int32_t* __restrict__       best_ids_m) { // [M] (also writes greedy argmax!)
-    const int m    = blockIdx.x;
-    const int lane = threadIdx.x & 31; // 1 warp = 32 lanes x 8 elems = 256 candidates!
-    const float*   bv = blk_val_m + (size_t)m * 256;
-    const int32_t* bi = blk_idx_m + (size_t)m * 256;
+constexpr int kVocab = 248320;
+constexpr int kSampleTiles = (kVocab + 1023) / 1024;
+static_assert(kSampleTiles <= 256);
 
-    float   v[8];
-    int32_t id[8];
+__global__ void q4_commit_history(int* last, const int* tokens, int offset, int n) {
+    for (int i = 0; i < n; ++i) last[tokens[i]] = offset + i;
+}
+
+// Apply penalties before truncation. Row m may see only drafts through m.
+__global__ void q4_penalize(float* logits, const int* last, const int* tokens,
+                           int offset, float repeat, float presence) {
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= kVocab) return;
+    int m = blockIdx.y;
+    int pos = last[id];
+    for (int i = 0; i <= m; ++i) if (tokens[i] == id) pos = offset + i;
+    if (pos < 0) return;
+    float v = logits[m * kVocab + id] - presence;
+    if (repeat > 0 && offset + m - pos < 128) v = v > 0 ? v / repeat : v * repeat;
+    logits[m * kVocab + id] = v;
+}
+
+// A tile may contain ALL global winners, e.g. adjacent digit token IDs.
+// Stable descending sorts preserve ascending token IDs on ties.
+__global__ void q4_top32_tiles(const float* logits, float* vals, int* ids) {
+    using Sort = cub::BlockRadixSort<float, 256, 4, int>;
+    __shared__ typename Sort::TempStorage tmp;
+    int first = blockIdx.x * 1024 + threadIdx.x * 4;
+    float v[4]; int id[4];
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i]  = bv[lane * 8 + i];
-        id[i] = bi[lane * 8 + i];
+    for (int i = 0; i < 4; ++i) {
+        id[i] = first + i;
+        v[i] = id[i] < kVocab ? logits[blockIdx.y * kVocab + id[i]] : -CUDART_INF_F;
     }
-    #pragma unroll
+    Sort(tmp).SortDescendingBlockedToStriped(v, id);
+    if (threadIdx.x < 32) {
+        int dst = (blockIdx.y * kSampleTiles + blockIdx.x) * 32 + threadIdx.x;
+        vals[dst] = v[0];
+        ids[dst] = id[0];
+    }
+}
+
+// Only the 32 lists with the highest maxima can contribute to the final 32.
+__global__ void q4_top32_merge(const float* vals, const int* ids, float* out_v, int* out_id) {
+    using Sort = cub::BlockRadixSort<float, 256, 1, int>;
+    __shared__ typename Sort::TempStorage tmp;
+    int lane = threadIdx.x;
+    int at[1] = {int((blockIdx.x * kSampleTiles + lane) * 32)};
+    float key[1] = {lane < kSampleTiles ? vals[at[0]] : -CUDART_INF_F};
+    Sort(tmp).SortDescending(key, at);
+    if (lane >= 32) return;
+    int ptr = at[0], id = ids[ptr];
+    float val = key[0];
     for (int k = 0; k < 32; ++k) {
-        float   best_v = -1e30f;
-        int32_t best_i = 0;
-        int     best_slot = 0;
+        float best = val;
+        int winner = id;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (v[i] > best_v) { best_v = v[i]; best_i = id[i]; best_slot = lane * 8 + i; }
+        for (int d = 16; d; d >>= 1) {
+            float v = __shfl_xor_sync(0xffffffffu, best, d);
+            int t = __shfl_xor_sync(0xffffffffu, winner, d);
+            if (v > best || (v == best && t < winner)) { best = v; winner = t; }
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float   pv = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
-            int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
-            int     ps = __shfl_xor_sync(0xFFFFFFFFu, best_slot, off);
-            if (pv > best_v || (pv == best_v && pi < best_i)) { best_v = pv; best_i = pi; best_slot = ps; }
+        if (!lane) {
+            out_v[blockIdx.x * 32 + k] = best;
+            out_id[blockIdx.x * 32 + k] = winner;
         }
-        if (lane == 0) {
-            top_val_m[m * 32 + k] = best_v;
-            top_idx_m[m * 32 + k] = best_i;
-            if (k == 0) best_ids_m[m] = best_i;
-        }
-        if ((best_slot >> 3) == lane) v[best_slot & 7] = -1e30f;
+        if (id == winner && k < 31) { ++ptr; val = vals[ptr]; id = ids[ptr]; }
     }
 }
 

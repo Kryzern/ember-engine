@@ -1,13 +1,10 @@
 #pragma once
 // Ember Qwen4-35B-A3B 128K High-Speed Context Engine:
 //   - Per-32-dim Q4_0 KV Cache (virtually lossless, 1.8x smaller than Q8_0, 3.6x smaller than FP16):
-//       * Hot 16,384-token (16K) ring buffer in VRAM (94 MiB target + 2.4 MiB MTP) -> 0 PCIe up to 16K!
-//       * Full 128K (131,072 tok) Q4_0 archive in CUDA-mapped pinned 64 GB RAM (0.70 GiB RAM, 0 VRAM!)
+//       * Linear device cache when it fits; otherwise a 64K device ring and mapped archive.
 //   - Qwen4 Native QSA Sparse Indexer (config.json: compress_ratio=4):
 //       * 32,768 compressed 4-token blocks in VRAM (40.6 MiB total across all 10 QSA layers)
-//       * When seq_len > 16K: scores older blocks in VRAM, picks top 384 blocks (1,536 older RAM tokens)
-//   - 24:1 Shared-SMEM FlashDecoding Split-K (8 GQA Q-heads x 3 speculative M-tokens share 1 KV read!):
-//       * Only ~8.8 MB PCIe/round past 16K (<0.8 ms/round) -> ~200 tok/s all the way to 128K!
+//       * Verify routes independently per token; prefill routes from each group's first token.
 
 #include "qwen4_mtp_spec.cuh"
 
@@ -22,11 +19,16 @@ constexpr int kIdxCompRatio = 4;
 constexpr int kMaxIdxBlocks = 32768; // 131,072 / 4
 constexpr int kIdxTopBlocks = 1024;  // QSA spec is 2048/4 = 512; 1024 (2x budget) measured best: exact-recall 105/108 vs 93 (512) vs 73 (old 256+max) on 6-76K needle sweep, ~-10% decode past 30K
 constexpr int kKvSplits     = 32;    // 64 concurrent CTAs saturating all 70 SMs & PCIe 3.0 x16!
+// Each prefill group routes from its FIRST query, never a future token.
+constexpr int kRouteSpan = 16;
+constexpr int kRouteGroups = 64 / kRouteSpan;
+static_assert(kRouteGroups >= 3 && kRouteSpan % 8 == 0 && 64 % kRouteSpan == 0);
 
 struct Qwen4Kv128K {
     int max_seq = 131072;
+    int hot_len = kHotKvLen;
 
-    // Hot 16K Q4_0 ring buffer in VRAM:
+    // Device Q4_0 cache:
     //   kq/vq: [layer, slot, 32] uint32_t (256 nibbles packed = 128 bytes/head)
     //   ks/vs: [layer, slot, 8]  half     (8 per-32-dim group scales = 16 bytes/head)
     uint32_t *d_hot_kq = nullptr, *d_hot_vq = nullptr;
@@ -46,7 +48,7 @@ struct Qwen4Kv128K {
     int32_t *d_sel_blk  = nullptr; // [M_MAX, kIdxTopBlocks] selected compressed block IDs
     float   *d_blk_sc   = nullptr; // [M_MAX, kMaxIdxBlocks] temporary block scores
 
-    // FlashDecoding Split-K partial buffers (~8.0 MiB) + 0.56 MiB VRAM Sparse KV Stage (1x PCIe gather!)
+    // FlashDecoding partial buffers and per-route staging for mapped KV.
     float    *d_part_o    = nullptr;
     float    *d_part_ml   = nullptr;
     uint32_t *d_stage_kq  = nullptr; // [kIdxTopBlocks*4, 2, 32] = 256 KB
@@ -62,10 +64,6 @@ struct Qwen4Kv128K {
             cudaMemset(*p, 0, b);
             return true;
         };
-        if (!av(&d_hot_kq, (size_t)10 * kHotKvLen * 2 * 32 * 4))  return false;
-        if (!av(&d_hot_vq, (size_t)10 * kHotKvLen * 2 * 32 * 4))  return false;
-        if (!av(&d_hot_ks, (size_t)10 * kHotKvLen * 2 * 8 * 2))   return false;
-        if (!av(&d_hot_vs, (size_t)10 * kHotKvLen * 2 * 8 * 2))   return false;
         if (!av(&d_mtp_kq, (size_t)kMtpKvLen * 2 * 32 * 4))       return false;
         if (!av(&d_mtp_vq, (size_t)kMtpKvLen * 2 * 32 * 4))       return false;
         if (!av(&d_mtp_ks, (size_t)kMtpKvLen * 2 * 8 * 2))        return false;
@@ -76,19 +74,32 @@ struct Qwen4Kv128K {
         if (!av(&d_idx_kq,   (size_t)10 * max_blks * 128))              return false;
         if (!av(&d_idx_ks,   (size_t)10 * max_blks * 2))                return false;
         if (!av(&d_idx_qk_m, (size_t)m_max * 640 * 4))                  return false;
-        if (!av(&d_sel_blk,  (size_t)kIdxTopBlocks * 4))                return false;
-        if (!av(&d_blk_sc,   (size_t)max_blks * 4))                     return false;
+        if (!av(&d_sel_blk,  (size_t)kRouteGroups * kIdxTopBlocks * 4)) return false;
+        if (!av(&d_blk_sc,   (size_t)kRouteGroups * max_blks * 4))      return false;
         size_t part_slots = std::max((size_t)m_max * 16 * 8, (size_t)8 * 16 * kKvSplits);
         if (!av(&d_part_o,    part_slots * 256 * 4))                    return false;
         if (!av(&d_part_ml,   part_slots * 2 * 4))                      return false;
-        if (!av(&d_stage_kq,  (size_t)kIdxTopBlocks * 4 * 2 * 32 * 4))  return false;
-        if (!av(&d_stage_vq,  (size_t)kIdxTopBlocks * 4 * 2 * 32 * 4))  return false;
-        if (!av(&d_stage_ks,  (size_t)kIdxTopBlocks * 4 * 2 * 8 * 2))   return false;
-        if (!av(&d_stage_vs,  (size_t)kIdxTopBlocks * 4 * 2 * 8 * 2))   return false;
-        if (!av(&d_stage_tok, (size_t)kIdxTopBlocks * 4 * 4))           return false;
+        // Plan once, after weights, drafter and scratch, before graph capture.
+        // Leave room for graph instantiation and desktop fluctuations under WDDM.
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return false;
+        constexpr size_t reserve = 448ull << 20;
+        constexpr size_t bytes_per_token = 10 * 2 * 2 * (32 * 4 + 8 * 2);
+        if (max_seq > kHotKvLen && free_bytes >= reserve + bytes_per_token * max_seq &&
+            !std::getenv("EMBER_QWEN4_MAPPED_KV")) hot_len = max_seq;
+        if (!av(&d_hot_kq, (size_t)10 * hot_len * 2 * 32 * 4)) return false;
+        if (!av(&d_hot_vq, (size_t)10 * hot_len * 2 * 32 * 4)) return false;
+        if (!av(&d_hot_ks, (size_t)10 * hot_len * 2 * 8 * 2)) return false;
+        if (!av(&d_hot_vs, (size_t)10 * hot_len * 2 * 8 * 2)) return false;
 
         // Allocate full max_seq Q4_0 archive in CUDA-mapped pinned host RAM (0 VRAM!)
-        if (max_seq > kHotKvLen) {
+        if (max_seq > hot_len) {
+            constexpr size_t staged = kRouteGroups * kIdxTopBlocks * 4;
+            if (!av(&d_stage_kq,  staged * 2 * 32 * 4)) return false;
+            if (!av(&d_stage_vq,  staged * 2 * 32 * 4)) return false;
+            if (!av(&d_stage_ks,  staged * 2 * 8 * 2))  return false;
+            if (!av(&d_stage_vs,  staged * 2 * 8 * 2))  return false;
+            if (!av(&d_stage_tok, staged * 4))          return false;
             size_t q_bytes = (size_t)10 * max_seq * 2 * 32 * 4;
             size_t s_bytes = (size_t)10 * max_seq * 2 * 8 * 2;
             size_t total   = 2 * q_bytes + 2 * s_bytes;
@@ -106,6 +117,9 @@ struct Qwen4Kv128K {
             std::fprintf(stderr, "[kv128k] ready: max_ctx=%d (hot %d VRAM Q4 + %.2f GiB mapped-RAM Q4 + %.1f MiB VRAM indexer)\n",
                          max_seq, kHotKvLen, total / (double)(1ULL << 30),
                          ((size_t)10 * max_blks * 130) / 1048576.0);
+        } else {
+            std::fprintf(stderr, "[kv128k] linear device KV: %d positions, %.1f MiB, no mapped archive\n",
+                         max_seq, hot_len * bytes_per_token / 1048576.0);
         }
         return true;
     }
@@ -160,9 +174,11 @@ __global__ void q4_qsa_prep_qkv_q4_m_kernel(
     uint32_t* __restrict__       ram_vq,
     half* __restrict__           ram_vs,
     const int32_t* __restrict__  d_pos,
-    float eps) {
+    float eps, const int* valid_rows = nullptr) {
     int blk  = blockIdx.x; // 0..15=Q heads, 16..17=KV heads
     int m    = blockIdx.y;
+    if (valid_rows && m >= *valid_rows) return;
+    if (!q_raw_m && blk < 16) return;
     int pos  = (*d_pos) + m;
     int lane = threadIdx.x & 31; // 8 elems/lane -> 256
 
@@ -262,7 +278,8 @@ __global__ void q4_qsa_prep_qkv_q4_m_kernel(
         }
 
         int g = lane >> 2;
-        int hot_slot = (pos & HOT_MASK) * 2 + hkv;
+        const bool linear = HOT_MASK == kHotKvMask && !ram_kq;
+        int hot_slot = (linear ? pos : (pos & HOT_MASK)) * 2 + hkv;
         hot_kq[(size_t)hot_slot * 32 + lane] = pk;
         hot_vq[(size_t)hot_slot * 32 + lane] = pv;
         if ((lane & 3) == 0) {
@@ -290,9 +307,11 @@ __global__ void q4_qsa_idx_prep_m_kernel(
     int8_t* __restrict__         idx_kq,   // [max_blks, 128]
     half* __restrict__           idx_ks,   // [max_blks]
     const int32_t* __restrict__  d_pos,
-    float eps) {
+    float eps, const int* valid_rows = nullptr) {
     int b    = blockIdx.x; // 0..3=Q, 4=K
     int m    = blockIdx.y;
+    const int rows = valid_rows ? *valid_rows : M;
+    if (m >= rows) return;
     int pos  = (*d_pos) + m;
     int lane = threadIdx.x & 31;
     float* ptr = idx_qk_m + (size_t)m * 640 + b * 128;
@@ -322,7 +341,7 @@ __global__ void q4_qsa_idx_prep_m_kernel(
         #pragma unroll
         for (int i = 0; i < 4; ++i) ptr[lane * 4 + i] = sv[lane * 4 + i];
     } else {
-        if (((pos & 3) != 3) && (m != M - 1)) return;
+        if (((pos & 3) != 3) && (m != rows - 1)) return;
         int blk_id = pos >> 2;
         float amax = 0.0f;
         #pragma unroll
@@ -339,7 +358,7 @@ __global__ void q4_qsa_idx_prep_m_kernel(
 }
 
 // 3. Score older compressed blocks in VRAM (exits immediately when seq_len <= kLocalAttnLen!)
-// For M-shared decode/prefill, pass M_SPAN = M so n_old_blks covers the full M-token batch!
+// M_SPAN is the stride between causal routing queries.
 template <int M_SCORE, int M_SPAN = 1>
 __global__ void q4_qsa_idx_score_m_kernel(
     const float* __restrict__   idx_qk_m, // [M, 640]
@@ -349,14 +368,14 @@ __global__ void q4_qsa_idx_score_m_kernel(
     const int32_t* __restrict__ d_pos,
     int max_blks) {
     int m = blockIdx.y;
-    int seq_len = (*d_pos) + m + M_SPAN;
-    if (seq_len <= kLocalAttnLen) return;
+    int seq_len = (*d_pos) + m * M_SPAN + 1;
+    if (seq_len <= kLocalAttnLen + kIdxTopBlocks * 4) return;
     int n_old_blks = (seq_len - kLocalAttnLen + kIdxCompRatio - 1) >> 2;
     int warp_global = blockIdx.x * 8 + (threadIdx.x >> 5);
     int total_warps = gridDim.x * 8;
     int lane = threadIdx.x & 31;
 
-    const float* q0 = idx_qk_m + (size_t)(m + (M_SPAN - 1)) * 640;
+    const float* q0 = idx_qk_m + (size_t)m * M_SPAN * 640;
     // Hoist all 4 Q heads (16 floats) into registers once before scanning up to 32K blocks!
     float4 qv0 = *reinterpret_cast<const float4*>(q0 + 0 * 128 + lane * 4);
     float4 qv1 = *reinterpret_cast<const float4*>(q0 + 1 * 128 + lane * 4);
@@ -390,7 +409,9 @@ __global__ void q4_qsa_idx_score_m_kernel(
     }
 }
 
-// True Global Top-kIdxTopBlocks selector (keeps first 16 sink/header blocks + binary-search exact Top-K in ~15 us!)
+// Radix-select nonnegative QSA scores, then compact in block-ID order. An
+// atomic append at an approximate threshold can drop a better block and even
+// reorder the FP32 reduction between two greedy runs of the same prompt.
 template <int M_SCORE, int M_SPAN = 1>
 __global__ void q4_qsa_idx_select_top_m_kernel(
     const float* __restrict__   blk_sc_m,
@@ -398,7 +419,7 @@ __global__ void q4_qsa_idx_select_top_m_kernel(
     const int32_t* __restrict__ d_pos,
     int max_blks) {
     int m = blockIdx.x;
-    int seq_len = (*d_pos) + m + M_SPAN;
+    int seq_len = (*d_pos) + m * M_SPAN + 1;
     if (seq_len <= kLocalAttnLen) return;
     int n_old_blks = (seq_len - kLocalAttnLen + kIdxCompRatio - 1) >> 2;
     const float* sc = blk_sc_m + (size_t)m * max_blks;
@@ -416,88 +437,67 @@ __global__ void q4_qsa_idx_select_top_m_kernel(
     constexpr int kNeed     = kIdxTopBlocks - kSinkBlks;
     if (tid < kSinkBlks) out[tid] = tid;
 
-    __shared__ float s_min[256], s_max[256];
-    __shared__ int   s_cnt[256];
-    __shared__ int   s_write_idx;
-    if (tid == 0) s_write_idx = kSinkBlks;
-
-    float lmin = 1e30f, lmax = -1e30f;
-    for (int i = kSinkBlks + tid; i < n_old_blks; i += 256) {
-        float v = sc[i];
-        lmin = fminf(lmin, v);
-        lmax = fmaxf(lmax, v);
-    }
-    s_min[tid] = lmin; s_max[tid] = lmax;
-    __syncthreads();
-    for (int off = 128; off > 0; off >>= 1) {
-        if (tid < off) {
-            s_min[tid] = fminf(s_min[tid], s_min[tid + off]);
-            s_max[tid] = fmaxf(s_max[tid], s_max[tid + off]);
-        }
+    __shared__ int hist[256], rank;
+    __shared__ unsigned int cutoff;
+    if (!tid) { cutoff = 0; rank = kNeed; }
+    const int lane = tid & 31, warp = tid >> 5;
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
         __syncthreads();
-    }
-    float lo = s_min[0], hi = s_max[0];
-
-    // 1-pass 256-bin SMEM histogram + 4-step fine binary search (5 passes total instead of 16 -> ~3x faster at 96K-128K!)
-    __shared__ int s_hist[256];
-    s_hist[tid] = 0;
-    __syncthreads();
-    float span = hi - lo;
-    if (span > 1e-6f) {
-        float inv_span = 255.0f / span;
+        const unsigned prefix = cutoff;
         for (int i = kSinkBlks + tid; i < n_old_blks; i += 256) {
-            int bin = min(255, max(0, (int)((sc[i] - lo) * inv_span)));
-            atomicAdd(&s_hist[bin], 1);
+            unsigned bits = __float_as_uint(sc[i]);
+            if ((bits & mask) == prefix) atomicAdd(&hist[(bits >> shift) & 255], 1);
         }
         __syncthreads();
-        if (tid == 0) {
-            int acc = 0, cut_bin = 0;
-            for (int b = 255; b >= 0; --b) {
-                acc += s_hist[b];
-                if (acc >= kNeed) { cut_bin = b; break; }
+        if (warp == 0) {
+            int remaining = rank;
+            for (int high = 255; high >= 0; high -= 32) {
+                int freq = hist[high - lane], sum = freq;
+                for (int d = 1; d < 32; d <<= 1) {
+                    int v = __shfl_up_sync(0xffffffffu, sum, d);
+                    if (lane >= d) sum += v;
+                }
+                int total = __shfl_sync(0xffffffffu, sum, 31);
+                if (remaining <= total) {
+                    if (remaining > sum - freq && remaining <= sum) {
+                        cutoff = prefix | ((unsigned)(high - lane) << shift);
+                        rank = remaining - (sum - freq);
+                    }
+                    break;
+                }
+                remaining -= total;
             }
-            s_min[0] = lo + (float)cut_bin * (span / 255.0f);
-            s_max[0] = lo + (float)(cut_bin + 1) * (span / 255.0f);
         }
+        mask |= 255u << shift;
         __syncthreads();
-        lo = s_min[0]; hi = s_max[0];
-        // 4-step fine refinement inside the single cutoff bin (exact 12-bit precision!)
-        for (int iter = 0; iter < 4; ++iter) {
-            float mid = 0.5f * (lo + hi);
-            int c = 0;
-            for (int i = kSinkBlks + tid; i < n_old_blks; i += 256) {
-                if (sc[i] >= mid) ++c;
-            }
-            s_cnt[tid] = c;
-            __syncthreads();
-            for (int off = 128; off > 0; off >>= 1) {
-                if (tid < off) s_cnt[tid] += s_cnt[tid + off];
-                __syncthreads();
-            }
-            if (s_cnt[0] >= kNeed) lo = mid;
-            else hi = mid;
-        }
     }
-
-    // Collect all blocks strictly > lo first, then fill any remaining slots with == lo
-    for (int i = kSinkBlks + tid; i < n_old_blks; i += 256) {
-        if (sc[i] > lo) {
-            int pos = atomicAdd(&s_write_idx, 1);
-            if (pos < kIdxTopBlocks) out[pos] = i;
-        }
+    const int span = (n_old_blks - kSinkBlks + 7) / 8;
+    const int first = kSinkBlks + warp * span, end = min(first + span, n_old_blks);
+    int better = 0, equal = 0;
+    for (int i = first + lane; i < end; i += 32) {
+        unsigned b = __float_as_uint(sc[i]);
+        better += b > cutoff;
+        equal += b == cutoff;
     }
+    better = __reduce_add_sync(0xffffffffu, better);
+    equal = __reduce_add_sync(0xffffffffu, equal);
+    if (!lane) { hist[warp] = better; hist[warp + 8] = equal; }
     __syncthreads();
-    if (s_write_idx < kIdxTopBlocks) {
-        for (int i = kSinkBlks + tid; i < n_old_blks; i += 256) {
-            if (sc[i] <= lo && sc[i] >= lo - 1e-5f) {
-                int pos = atomicAdd(&s_write_idx, 1);
-                if (pos < kIdxTopBlocks) out[pos] = i;
-            }
-        }
-    }
-    __syncthreads();
-    for (int b = s_write_idx + tid; b < kIdxTopBlocks; b += 256) {
-        out[b] = -1;
+    int dst = kSinkBlks, tie = kIdxTopBlocks - rank;
+    for (int w = 0; w < warp; ++w) { dst += hist[w]; tie += hist[w + 8]; }
+    const unsigned before = (1u << lane) - 1;
+    for (int base = first; base < end; base += 32) {
+        int i = base + lane;
+        unsigned b = i < end ? __float_as_uint(sc[i]) : 0;
+        unsigned gt = __ballot_sync(0xffffffffu, i < end && b > cutoff);
+        unsigned eq = __ballot_sync(0xffffffffu, i < end && b == cutoff);
+        if (gt & (1u << lane)) out[dst + __popc(gt & before)] = i;
+        int t = tie + __popc(eq & before);
+        if ((eq & (1u << lane)) && t < kIdxTopBlocks) out[t] = i;
+        dst += __popc(gt);
+        tie += __popc(eq);
     }
 }
 
@@ -516,7 +516,7 @@ void q4_qsa_attn_q4_128k_split_m_kernel(
     const half* __restrict__     ram_ks,    // [max_seq, 2, 8]  or nullptr
     const uint32_t* __restrict__ ram_vq,
     const half* __restrict__     ram_vs,
-    const int32_t* __restrict__  sel_blk0,  // [kIdxTopBlocks] (shared m=0 sparse blocks)
+    const int32_t* __restrict__  sel_blk0,  // [M_TOTAL / M_BLK, kIdxTopBlocks]
     float* __restrict__          part_o,    // [M_TOTAL, 16, kKvSplits, 256]
     float* __restrict__          part_ml,   // [M_TOTAL, 16, kKvSplits, 2]
     const int32_t* __restrict__  d_pos,
@@ -531,7 +531,9 @@ void q4_qsa_attn_q4_128k_split_m_kernel(
     const int lane    = tid & 31;
     const int hq      = hkv * 8 + warp;
 
-    const int vram_start = (max_seq_len > HOT_LEN) ? (max_seq_len - HOT_LEN) : 0;
+    // Prep already wrote *all* M_TOTAL rows, including later speculative rows.
+    const bool linear = HOT_LEN == kHotKvLen && !ram_kq;
+    const int vram_start = linear ? 0 : max(0, *d_pos + M_TOTAL - HOT_LEN);
     const int local_win  = (d_min_pos != nullptr) ? HOT_LEN : kLocalAttnLen;
     int hot_start = (max_seq_len > local_win) ? (max_seq_len - local_win) : 0;
     if (d_min_pos != nullptr) {
@@ -643,7 +645,7 @@ void q4_qsa_attn_q4_128k_split_m_kernel(
     for (int t0 = hot_start + sp * 4; t0 < max_seq_len; t0 += kKvSplits * 4) {
         int cnt = min(4, max_seq_len - t0);
         if (ld_b < cnt) {
-            int slot = ((t0 + ld_b) & HOT_MASK) * 2 + hkv;
+            int slot = (linear ? t0 + ld_b : ((t0 + ld_b) & HOT_MASK)) * 2 + hkv;
             if (ld_w < 32) {
                 s_k[ld_b][ld_w] = __ldg(hot_kq + (size_t)slot * 32 + ld_w);
                 if (ld_w < 8) s_ks[ld_b][ld_w] = __half2float(__ldg(hot_ks + (size_t)slot * 8 + ld_w));
@@ -659,8 +661,9 @@ void q4_qsa_attn_q4_128k_split_m_kernel(
 
     // Part B: Sparse older blocks (read from fast 16K VRAM ring if t >= vram_start, else 128K mapped RAM!)
     if (has_sparse) {
-        for (int bi = sp; bi < kIdxTopBlocks; bi += kKvSplits) {
-            int blk_id = sel_blk0[bi];
+        const int blocks = min(kIdxTopBlocks, (hot_start + 3) >> 2);
+        for (int bi = sp; bi < blocks; bi += kKvSplits) {
+            int blk_id = sel_blk0[blockIdx.y * kIdxTopBlocks + bi];
             if (blk_id < 0) continue;
             int t0 = blk_id << 2;
             int cnt = min(4, hot_start - t0);
@@ -668,7 +671,7 @@ void q4_qsa_attn_q4_128k_split_m_kernel(
             if (ld_b < cnt) {
                 int tok_t = t0 + ld_b;
                 if (tok_t >= vram_start) {
-                    int slot = (tok_t & HOT_MASK) * 2 + hkv;
+                    int slot = (linear ? tok_t : (tok_t & HOT_MASK)) * 2 + hkv;
                     if (ld_w < 32) {
                         s_k[ld_b][ld_w] = __ldg(hot_kq + (size_t)slot * 32 + ld_w);
                         if (ld_w < 8) s_ks[ld_b][ld_w] = __half2float(__ldg(hot_ks + (size_t)slot * 8 + ld_w));
