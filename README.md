@@ -60,7 +60,7 @@ Quality (`24,675` held-out tokens across 6 domains vs `6.05 bpw` reference teach
    ```
 4. Point any OpenAI client (Pi, Open WebUI, Continue, Cline, curl) at `http://127.0.0.1:19124/v1`.
 
-Requirements: Windows 10/11, NVIDIA RTX 50 series (`sm_120a`) with CUDA 13 driver, 16 GB+ VRAM, 32 GB+ system RAM (for the `14.60 GiB` 6-bit n-gram table), Python 3.10+ (stdlib only; `pillow` optional for vision).
+Requirements: Windows 10/11, NVIDIA RTX 30/40/50 series or A100 (`sm_80`, `sm_86`, `sm_89`, `sm_120a` native cubins built in; tuned and tested on RTX 5070 Ti, 30/40/A100 untested on hardware) with CUDA 13 driver, 16 GB+ VRAM, 32 GB+ system RAM (for the `14.60 GiB` 6-bit n-gram table), Python 3.10+ (stdlib only; `pillow` optional for vision).
 
 ---
 
