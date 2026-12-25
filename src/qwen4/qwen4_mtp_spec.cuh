@@ -596,8 +596,9 @@ __global__ void q4_gdn_conv1d_silu_m_kernel(
     float* __restrict__          qkv_m,         // [M, 8192] in/out
     float* __restrict__          replay_raw_qkv,
     float* __restrict__          replay_qkv,
-    const int* valid_rows = nullptr
+    const int* valid_rows = nullptr, const int* d_owed = nullptr, size_t half_len = 0
 ) {
+    if (d_owed) replay_qkv += d_owed[2] * half_len;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 8192) return;
     float* st = conv_state + c * 4;
@@ -628,8 +629,10 @@ void q4_gdn_ab_gates_fused_m_kernel(
     float* __restrict__          g_log_m,      // [M, 32]
     float* __restrict__          beta_m,       // [M, 32]
     float* __restrict__          replay_glog,  // [M, 32]
-    float* __restrict__          replay_beta   // [M, 32]
+    float* __restrict__          replay_beta,  // [M, 32]
+    const int* d_owed = nullptr, size_t half_len = 0
 ) {
+    if (d_owed) { replay_glog += d_owed[2] * half_len; replay_beta += d_owed[2] * half_len; }
     const int hv  = blockIdx.x;
     const int m   = blockIdx.y;
     const int tid = threadIdx.x;
@@ -748,6 +751,123 @@ void q4_gdn_step_m_strided_kernel(
     *reinterpret_cast<float4*>(s_row1) = sr1;
 }
 
+// Step for speculative rounds. S holds the state before the previous round; the tokens that round accepted are
+// applied first, S is stored once, and this round's rows then run without touching memory again.
+// d_owed = {accepted tokens, -, log half the current round writes}; log_* = both halves for this layer, `half_*` apart.
+template <int M>
+__global__ __launch_bounds__(128)
+void q4v_gdn_lazy_step_kernel(
+    float* __restrict__       S,     // [32, 128, 128]
+    const float* __restrict__ qkv_m, // [M, 8192]
+    const float* __restrict__ g_log, // [M, 32]
+    const float* __restrict__ beta,  // [M, 32]
+    float* __restrict__       y_m,   // [M, 32, 128]
+    const float* __restrict__ log_qkv, const float* __restrict__ log_gl, const float* __restrict__ log_bt,
+    size_t half_qkv, size_t half_g, const int* __restrict__ d_owed) {
+    const int n_steps = d_owed[0], prev = 1 - d_owed[2];
+    log_qkv += prev * half_qkv; log_gl += prev * half_g; log_bt += prev * half_g;
+    const int hv     = blockIdx.y;
+    const int hk     = hv >> 1;
+    const int dv_blk = blockIdx.x * 8;
+    const int warp   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int dv0 = dv_blk + warp * 2 + 0;
+    const int dv1 = dv_blk + warp * 2 + 1;
+    const int dk0 = lane * 4;
+    float* s_row0 = S + ((size_t)hv * 128 + dv0) * 128 + dk0;
+    float* s_row1 = S + ((size_t)hv * 128 + dv1) * 128 + dk0;
+    float4 sr0 = *reinterpret_cast<const float4*>(s_row0);
+    float4 sr1 = *reinterpret_cast<const float4*>(s_row1);
+    constexpr float inv_sqrt_dk = 0.08838834764831845f;
+    for (int m = 0; m < n_steps; ++m) {
+        const float* base_qkv = log_qkv + (size_t)m * 8192;
+        float4 kv = *reinterpret_cast<const float4*>(base_qkv + 2048 + hk * 128 + dk0);
+        float k_sq = kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, off);
+        float k_inv = rsqrtf(k_sq + 1e-6f);
+        kv.x *= k_inv; kv.y *= k_inv; kv.z *= k_inv; kv.w *= k_inv;
+
+        const float decay = expf(log_gl[m * 32 + hv]);
+        const float bval  = log_bt[m * 32 + hv];
+        const float v0    = base_qkv[4096 + hv * 128 + dv0];
+        const float v1    = base_qkv[4096 + hv * 128 + dv1];
+
+        sr0.x *= decay; sr0.y *= decay; sr0.z *= decay; sr0.w *= decay;
+        sr1.x *= decay; sr1.y *= decay; sr1.z *= decay; sr1.w *= decay;
+
+        float vp0 = sr0.x*kv.x + sr0.y*kv.y + sr0.z*kv.z + sr0.w*kv.w;
+        float vp1 = sr1.x*kv.x + sr1.y*kv.y + sr1.z*kv.z + sr1.w*kv.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            vp0 += __shfl_xor_sync(0xFFFFFFFFu, vp0, off);
+            vp1 += __shfl_xor_sync(0xFFFFFFFFu, vp1, off);
+        }
+        const float d0 = bval * (v0 - vp0);
+        const float d1 = bval * (v1 - vp1);
+        sr0.x = fmaf(d0, kv.x, sr0.x); sr0.y = fmaf(d0, kv.y, sr0.y);
+        sr0.z = fmaf(d0, kv.z, sr0.z); sr0.w = fmaf(d0, kv.w, sr0.w);
+        sr1.x = fmaf(d1, kv.x, sr1.x); sr1.y = fmaf(d1, kv.y, sr1.y);
+        sr1.z = fmaf(d1, kv.z, sr1.z); sr1.w = fmaf(d1, kv.w, sr1.w);
+    }
+    if (n_steps > 0) {
+        *reinterpret_cast<float4*>(s_row0) = sr0;
+        *reinterpret_cast<float4*>(s_row1) = sr1;
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float* base_qkv = qkv_m + (size_t)m * 8192;
+        float4 qv = *reinterpret_cast<const float4*>(base_qkv + hk * 128 + dk0);
+        float4 kv = *reinterpret_cast<const float4*>(base_qkv + 2048 + hk * 128 + dk0);
+        float q_sq = qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w;
+        float k_sq = kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, off);
+            k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, off);
+        }
+        float q_inv = rsqrtf(q_sq + 1e-6f) * inv_sqrt_dk;
+        float k_inv = rsqrtf(k_sq + 1e-6f);
+        qv.x *= q_inv; qv.y *= q_inv; qv.z *= q_inv; qv.w *= q_inv;
+        kv.x *= k_inv; kv.y *= k_inv; kv.z *= k_inv; kv.w *= k_inv;
+
+        const float decay = expf(g_log[m * 32 + hv]);
+        const float bval  = beta[m * 32 + hv];
+        const float v0    = base_qkv[4096 + hv * 128 + dv0];
+        const float v1    = base_qkv[4096 + hv * 128 + dv1];
+
+        sr0.x *= decay; sr0.y *= decay; sr0.z *= decay; sr0.w *= decay;
+        sr1.x *= decay; sr1.y *= decay; sr1.z *= decay; sr1.w *= decay;
+
+        float vp0 = sr0.x*kv.x + sr0.y*kv.y + sr0.z*kv.z + sr0.w*kv.w;
+        float vp1 = sr1.x*kv.x + sr1.y*kv.y + sr1.z*kv.z + sr1.w*kv.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            vp0 += __shfl_xor_sync(0xFFFFFFFFu, vp0, off);
+            vp1 += __shfl_xor_sync(0xFFFFFFFFu, vp1, off);
+        }
+        const float d0 = bval * (v0 - vp0);
+        const float d1 = bval * (v1 - vp1);
+        sr0.x = fmaf(d0, kv.x, sr0.x); sr0.y = fmaf(d0, kv.y, sr0.y);
+        sr0.z = fmaf(d0, kv.z, sr0.z); sr0.w = fmaf(d0, kv.w, sr0.w);
+        sr1.x = fmaf(d1, kv.x, sr1.x); sr1.y = fmaf(d1, kv.y, sr1.y);
+        sr1.z = fmaf(d1, kv.z, sr1.z); sr1.w = fmaf(d1, kv.w, sr1.w);
+
+        float yo0 = sr0.x*qv.x + sr0.y*qv.y + sr0.z*qv.z + sr0.w*qv.w;
+        float yo1 = sr1.x*qv.x + sr1.y*qv.y + sr1.z*qv.z + sr1.w*qv.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            yo0 += __shfl_xor_sync(0xFFFFFFFFu, yo0, off);
+            yo1 += __shfl_xor_sync(0xFFFFFFFFu, yo1, off);
+        }
+        if (lane == 0) {
+            y_m[((size_t)m * 32 + hv) * 128 + dv0] = yo0;
+            y_m[((size_t)m * 32 + hv) * 128 + dv1] = yo1;
+        }
+    }
+}
+
 // All-30-layers-in-parallel exact GDN S rollback replay (0.10 ms!)
 // Grid: dim3(16, 32, 30), Block: 128 threads
 __global__ __launch_bounds__(128)
@@ -756,7 +876,12 @@ void q4_gdn_replay_all30_kernel(
     const float* __restrict__ replay_qkv_all,// [30, M_MAX, 8192]
     const float* __restrict__ replay_gl_all, // [30, M_MAX, 32]
     const float* __restrict__ replay_bt_all, // [30, M_MAX, 32]
-    int M_MAX, int n_steps) {
+    int M_MAX, int n_steps, const int* __restrict__ d_steps = nullptr) { // d_steps = {steps, -, half}: logs in two halves
+    if (d_steps) {
+        n_steps = d_steps[0];
+        const size_t half_rows = (size_t)(1 - d_steps[2]) * 30 * M_MAX;
+        replay_qkv_all += half_rows * 8192; replay_gl_all += half_rows * 32; replay_bt_all += half_rows * 32;
+    }
     const int gi     = blockIdx.z; // 0..29
     const int hv     = blockIdx.y; // 0..31
     const int hk     = hv >> 1;
@@ -811,7 +936,8 @@ void q4_gdn_replay_all30_kernel(
 __global__ void q4_gdn_conv_replay_all30_kernel(
     float* __restrict__      conv_all,      // [30, 8192, 4] (restored from bak)
     const float* __restrict__ raw_qkv_all,  // [30, M_MAX, 8192]
-    int M_MAX, int n_steps) {
+    int M_MAX, int n_steps, const int* __restrict__ d_steps = nullptr) { // d_steps = {steps, M_MAX}
+    if (d_steps) { n_steps = d_steps[0]; M_MAX = d_steps[1]; }
     int gi = blockIdx.y;
     int c  = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 8192) return;
@@ -1336,7 +1462,8 @@ __global__ void q4_argmax_m_final_kernel(const float* __restrict__ bv_m, const i
 __global__ void q4_ple_conv_replay_kernel(
     float* __restrict__      ple_conv,     // [8192, 10] (restored from bak)
     const float* __restrict__ ple_nc_m,    // [M_MAX, 8192]
-    int n_steps) {
+    int n_steps, const int* __restrict__ d_steps = nullptr) {
+    if (d_steps) n_steps = *d_steps;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 8192) return;
     float* st = ple_conv + c * 10;
@@ -2300,8 +2427,26 @@ __global__ void q4_router_topk_dedup_m_kernel(
         }
     }
     __syncthreads();
-    static_assert(M * 8 <= 32);
-    if (m == 0) {
+    if constexpr (M > 4) { // more routes than one warp can match: scan the shared list instead
+        constexpr int R = M * 8;
+        static_assert(R <= 128);
+        __shared__ uint8_t s_lead[R];
+        const int f = threadIdx.x;
+        int first = R, cnt = 0, rank = 0, eid = -1;
+        if (f < R) {
+            eid = s_ids[f];
+            for (int j = 0; j < R; ++j) if (s_ids[j] == eid) { if (first == R) first = j; ++cnt; rank += j < f; }
+            s_lead[f] = first == f;
+        }
+        __syncthreads();
+        if (f < R) {
+            int slot = 0, all = 0;
+            for (int j = 0; j < R; ++j) { all += s_lead[j]; slot += j < first && s_lead[j]; }
+            if (f == 0) *n_unique = all;
+            if (first == f) { u_eid[slot] = eid; u_cnt[slot] = cnt; }
+            u_flat[slot * M + rank] = f;
+        }
+    } else if (m == 0) {
         int eid = lane < M * 8 ? s_ids[lane] : -1;
         unsigned peers = __match_any_sync(0xffffffffu, eid);
         int first = __ffs(peers) - 1;

@@ -40,7 +40,7 @@ __device__ __forceinline__ void p32_mma_m16n8k32_s8(
           "r"(z), "r"(z), "r"(z), "r"(z));
 }
 
-template <int K_BITS>
+template <int K_BITS, int CB = 2>
 __device__ __forceinline__ uint32_t p32_dq_pair_smem(const uint32_t* w_smem, int off, int tile_u32) {
     const int b0p = (off + 257) * K_BITS - 16;
     const int b2p = b0p + K_BITS + 16;
@@ -52,7 +52,7 @@ __device__ __forceinline__ uint32_t p32_dq_pair_smem(const uint32_t* w_smem, int
     const uint32_t w1 = __funnelshift_r(wb, wa, s2) & 0xFFFFu;
     const uint32_t s1 = (uint32_t)(s2 + K_BITS);
     const uint32_t w0 = ((s1 < 32u) ? __funnelshift_r(wb, wa, s1) : (wa >> (s1 - 32u))) & 0xFFFFu;
-    return ember::exl3::decode_codebook_x2_u32<2>(w0, w1);
+    return ember::exl3::decode_codebook_x2_u32<CB>(w0, w1);
 }
 
 // 1. SMEM-Cached M=64 EXL3 Tensor Core GEMM (1x weight load for ALL 64 tokens + optional Split-K!)
@@ -66,10 +66,16 @@ void exl3_gemm_mma_m64_f16svh_kernel(
     float* __restrict__          y_out,       // [64, N_dim] if FUSE_OUT_HAD else [split_k, 64, N_dim]
     int K_dim, int N_dim, int split_k,
     float* __restrict__          fuse_X = nullptr,    // [64, 4, 2048]
-    const float* __restrict__    fuse_post = nullptr) // [64, 4]
+    const float* __restrict__    fuse_post = nullptr, // [64, 4]
+    const int* __restrict__      valid_rows = nullptr) // wide graph: grid z = 64-token group, split_k == 1
 {
     using namespace ember::exl3;
     constexpr int tile_u32 = K_BITS * 8 + (HALF ? 4 : 0);
+    const int tok0 = blockIdx.z * 64;
+    if (valid_rows && tok0 >= *valid_rows) return;
+    x_rot_h += (size_t)tok0 * K_dim;
+    if (y_out) y_out += (size_t)tok0 * N_dim;
+    if (fuse_X) { fuse_X += (size_t)tok0 * 8192; fuse_post += (size_t)tok0 * 4; }
 
     const int tid     = threadIdx.x;
     const int warp    = tid >> 5;
@@ -99,6 +105,9 @@ void exl3_gemm_mma_m64_f16svh_kernel(
     if (tk_start < tk_end) {
         sx[0][xm0][xk] = __ldg(x_row0 + (tk_start << 3) + xk);
         sx[0][xm1][xk] = __ldg(x_row1 + (tk_start << 3) + xk);
+        // Inputs wait in registers for one tile, so a store never waits for its own load.
+        uint32_t px0 = 0u, px1 = 0u;
+        if (tk_start + 1 < tk_end) { px0 = __ldg(x_row0 + ((tk_start + 1) << 3) + xk); px1 = __ldg(x_row1 + ((tk_start + 1) << 3) + xk); }
         if constexpr (tile_u32 <= 32) {
             uint32_t r0 = (lane < tile_u32) ? __ldg(g_tile + lane) : 0u;
             g_tile += tile_stride;
@@ -107,8 +116,9 @@ void exl3_gemm_mma_m64_f16svh_kernel(
                 const int cur = (tk - tk_start) & 1;
                 const int nxt = cur ^ 1;
                 if (tk + 1 < tk_end) {
-                    sx[nxt][xm0][xk] = __ldg(x_row0 + ((tk + 1) << 3) + xk);
-                    sx[nxt][xm1][xk] = __ldg(x_row1 + ((tk + 1) << 3) + xk);
+                    sx[nxt][xm0][xk] = px0;
+                    sx[nxt][xm1][xk] = px1;
+                    if (tk + 2 < tk_end) { px0 = __ldg(x_row0 + ((tk + 2) << 3) + xk); px1 = __ldg(x_row1 + ((tk + 2) << 3) + xk); }
                 }
                 uint32_t n0 = (tk + 1 < tk_end && lane < tile_u32) ? __ldg(g_tile + lane) : 0u;
                 if (tk + 1 < tk_end) g_tile += tile_stride;
@@ -133,8 +143,9 @@ void exl3_gemm_mma_m64_f16svh_kernel(
                 const int cur = (tk - tk_start) & 1;
                 const int nxt = cur ^ 1;
                 if (tk + 1 < tk_end) {
-                    sx[nxt][xm0][xk] = __ldg(x_row0 + ((tk + 1) << 3) + xk);
-                    sx[nxt][xm1][xk] = __ldg(x_row1 + ((tk + 1) << 3) + xk);
+                    sx[nxt][xm0][xk] = px0;
+                    sx[nxt][xm1][xk] = px1;
+                    if (tk + 2 < tk_end) { px0 = __ldg(x_row0 + ((tk + 2) << 3) + xk); px1 = __ldg(x_row1 + ((tk + 2) << 3) + xk); }
                 }
                 w_smem[lane] = p0;
                 if (lane + 32 < tile_u32) w_smem[lane + 32] = p1;
@@ -418,6 +429,8 @@ void q4_hc8_up_mix_tc_m64_kernel(
     const float* __restrict__  Xn_m,     // [64, 4, 2048]
     float* __restrict__        h_m)      // [64, 2048]
 {
+    const int tok0 = blockIdx.y * 64;
+    t_m += (size_t)tok0 * 256; Xn_m += (size_t)tok0 * 8192; h_m += (size_t)tok0 * 2048;
     union {
         int8_t st_q[64][256];      // 16 KB
         float  s_mix[4][64][16];   // 16 KB
@@ -1092,7 +1105,8 @@ __global__ void q4_gather_sparse_kv_stage_kernel(
 
 // 8b. Tensor Core m16n8k16 FlashDecoding Q4_0 QSA Prefill for M=64 (ZERO PCIe reads — reads VRAM stage!)
 // Grid: dim3(2 * kPrefillKvSplits, 8), Block: 512 threads
-template <int HOT_LEN, int HOT_MASK>
+// MIRROR: st_* hold this layer's archive at its original positions (only the selected blocks are filled in).
+template <int HOT_LEN, int HOT_MASK, int M_BATCH = kPrefillM, int SPLITS = kPrefillKvSplits, bool MIRROR = false>
 __global__ __launch_bounds__(512, 1)
 void q4_qsa_attn_q4_tc_prefill64_kernel(
     const float* __restrict__    q_m,       // [64, 4096]
@@ -1111,11 +1125,11 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
     const int32_t* __restrict__  sel_blk,
     const int* valid_rows = nullptr)
 {
-    const int hkv     = blockIdx.x / kPrefillKvSplits;
-    const int sp      = blockIdx.x % kPrefillKvSplits;
+    const int hkv     = blockIdx.x / SPLITS;
+    const int sp      = blockIdx.x % SPLITS;
     const int m_base  = blockIdx.y * 8; // 0, 8, ..., 56
     const int pos0    = (*d_pos) + m_base;
-    const int rows = valid_rows ? *valid_rows : kPrefillM;
+    const int rows = valid_rows ? *valid_rows : M_BATCH;
     if (m_base >= rows) return;
     const int max_seq_len = *d_pos + min(m_base + 8, rows);
 
@@ -1139,8 +1153,8 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
 
     if (!has_hot && !has_sparse) {
         if (d_warp == 0 && tid4 == 0) {
-            size_t o0 = ((size_t)(tok0 * 16 + hq_g) * kPrefillKvSplits + sp) * 2;
-            size_t o1 = ((size_t)(tok1 * 16 + hq_g) * kPrefillKvSplits + sp) * 2;
+            size_t o0 = ((size_t)(tok0 * 16 + hq_g) * SPLITS + sp) * 2;
+            size_t o1 = ((size_t)(tok1 * 16 + hq_g) * SPLITS + sp) * 2;
             part_ml[o0] = -1e30f; part_ml[o0 + 1] = 0.0f;
             part_ml[o1] = -1e30f; part_ml[o1 + 1] = 0.0f;
         }
@@ -1300,12 +1314,12 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
     };
 
     // Part A: Hot local window (100% VRAM!)
-    for (int t0 = hot_start + sp * 16; t0 < max_seq_len; t0 += kPrefillKvSplits * 16) {
+    for (int t0 = hot_start + sp * 16; t0 < max_seq_len; t0 += SPLITS * 16) {
         int tok_t = t0 + ld_b;
         bool valid = (tok_t < max_seq_len);
         if (ld_w == 0) s_tok_t[ld_b] = valid ? tok_t : -1;
         if (valid) {
-            int slot = (st_tok ? (tok_t & HOT_MASK) : tok_t) * 2 + hkv;
+            int slot = (MIRROR || st_tok ? (tok_t & HOT_MASK) : tok_t) * 2 + hkv;
             uint32_t kw = __ldg(hot_kq + (size_t)slot * 32 + ld_w);
             float ksc   = __half2float(__ldg(hot_ks + (size_t)slot * 8 + ld_g));
             uint32_t vw = __ldg(hot_vq + (size_t)slot * 32 + ld_w);
@@ -1322,15 +1336,17 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
     // Up to ring capacity, read selected blocks directly. Beyond it, the gather
     // ran before the ring was overwritten and staged both hot and cold slots.
     if (has_sparse) {
-        const bool staged = st_tok && *d_pos + kPrefillM > HOT_LEN;
+        const bool listed = !MIRROR && st_tok && *d_pos + M_BATCH > HOT_LEN;
+        const int cold_end = MIRROR ? *d_pos + rows - HOT_LEN : 0;
         const int kGroups = min(kIdxTopBlocks / 4, (hot_start + 15) / 16);
-        for (int bi_grp = sp; bi_grp < kGroups; bi_grp += kPrefillKvSplits) {
+        for (int bi_grp = sp; bi_grp < kGroups; bi_grp += SPLITS) {
             int st_idx = route * kIdxTopBlocks * 4 + bi_grp * 16 + ld_b;
-            int tok_t = staged ? st_tok[st_idx] : sel_blk[st_idx >> 2] * 4 + (ld_b & 3);
+            int tok_t = listed ? st_tok[st_idx] : sel_blk[st_idx >> 2] * 4 + (ld_b & 3);
             bool valid = (tok_t >= 0 && tok_t < hot_start);
             if (ld_w == 0) s_tok_t[ld_b] = valid ? tok_t : -1;
             if (valid) {
-                size_t slot = (size_t)(staged ? st_idx : tok_t) * 2 + hkv;
+                const bool staged = MIRROR ? tok_t < cold_end : listed;
+                size_t slot = (size_t)(listed ? st_idx : MIRROR && !staged ? (tok_t & HOT_MASK) : tok_t) * 2 + hkv;
                 uint32_t kw = __ldg((staged ? st_kq : hot_kq) + slot * 32 + ld_w);
                 float ksc   = __half2float(__ldg((staged ? st_ks : hot_ks) + slot * 8 + ld_g));
                 uint32_t vw = __ldg((staged ? st_vq : hot_vq) + slot * 32 + ld_w);
@@ -1344,8 +1360,8 @@ void q4_qsa_attn_q4_tc_prefill64_kernel(
         }
     }
 
-    size_t base0 = (size_t)(tok0 * 16 + hq_g) * kPrefillKvSplits + sp;
-    size_t base1 = (size_t)(tok1 * 16 + hq_g) * kPrefillKvSplits + sp;
+    size_t base0 = (size_t)(tok0 * 16 + hq_g) * SPLITS + sp;
+    size_t base1 = (size_t)(tok1 * 16 + hq_g) * SPLITS + sp;
     float* po0 = part_o + base0 * 256 + d_warp * 64;
     float* po1 = part_o + base1 * 256 + d_warp * 64;
     #pragma unroll

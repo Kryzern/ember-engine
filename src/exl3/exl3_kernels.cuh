@@ -15,9 +15,16 @@
 
 namespace ember::exl3 {
 
+constexpr float kCb8Scale = 4.0f * 0.006767273f;
+
 template <int CB>
 __device__ __forceinline__ uint32_t decode_codebook_x2_u32(uint32_t w0, uint32_t w1) {
-    if constexpr (CB == 2) {
+    if constexpr (CB == 8) {
+        // Codebook 2 rounded to int8, two values in the low 16 bits. One unit = 4 codebook steps (kCb8Scale).
+        const uint32_t s0 = __dp4a(w0 * 0x83DCD12Du, 0x01010101u, 4u) >> 2;
+        const uint32_t s1 = __dp4a(w1 * 0x83DCD12Du, 0x01010101u, 4u) >> 2;
+        return (s0 | (s1 << 8)) ^ 0x8080u;
+    } else if constexpr (CB == 2) {
         uint32_t x0 = w0 * 0x83DCD12Du;
         uint32_t x1 = w1 * 0x83DCD12Du;
         constexpr uint32_t acc = 0x6400u;
@@ -385,5 +392,51 @@ void exl3_gemv_mma_kernel(
         }
     }
 }
+
+// One lane's eight weights of a 16x16 EXL3 tile come from one bit window of 16 + 7K bits that ends at bit
+// (lane + 1) * 8K. Reading just those words needs no shuffles (which cost as much as seven adds here).
+template <int K_BITS, bool HALF> struct Q4wWindow {
+    static constexpr int tile_u32 = K_BITS * 8 + (HALF ? 4 : 0), K2 = 2 * K_BITS + (HALF ? 1 : 0);
+    static constexpr int span = 16 + (7 * K2 + 1) / 2;
+    static constexpr int step = (4 * K2) % 32, align = step == 0 ? 32 : (step & -step), s_max = 32 - align;
+    static constexpr int NW = (span + s_max + 31) / 32;
+    int at[NW], s;
+    __device__ __forceinline__ explicit Q4wWindow(int lane) {
+        const int e = (lane + 1) * 4 * K2, hi = (e - 1) >> 5;
+        s = (-e) & 31;
+        #pragma unroll
+        for (int i = 0; i < NW; ++i) at[i] = hi - i < 0 ? hi - i + tile_u32 : hi - i;
+    }
+    // 16-bit trellis state of weight J (7 = lowest bits)
+    template <int J> __device__ __forceinline__ static uint32_t state(const uint32_t (&n)[3]) {
+        constexpr int p = ((7 - J) * K2 + 1) / 2, w = p >> 5, b = p & 31;
+        if constexpr (b == 0) return n[w] & 0xffffu;
+        else if constexpr (b == 16) return n[w] >> 16;
+        else if constexpr (b < 16) return ember::exl3::bfe16_const<b>(n[w]);
+        else return __funnelshift_r(n[w], n[w + 1], b) & 0xffffu;
+    }
+    __device__ __forceinline__ void normalize(const uint32_t (&w)[NW], uint32_t (&n)[3]) const {
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            if constexpr (s_max == 0) n[i] = i < NW ? w[min(i, NW - 1)] : 0u;
+            else n[i] = i < NW ? __funnelshift_r(w[min(i, NW - 1)], i + 1 < NW ? w[min(i + 1, NW - 1)] : 0u, s) : 0u;
+        }
+    }
+    // fp16 fragment, same values as dq8_reg_to_mma_a<K, 2>
+    __device__ __forceinline__ void decode_f16(const uint32_t (&w)[NW], uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) const {
+        uint32_t n[3]; normalize(w, n);
+        a0 = decode_codebook_x2_u32<2>(state<0>(n), state<1>(n)); a2 = decode_codebook_x2_u32<2>(state<2>(n), state<3>(n));
+        a1 = decode_codebook_x2_u32<2>(state<4>(n), state<5>(n)); a3 = decode_codebook_x2_u32<2>(state<6>(n), state<7>(n));
+    }
+    // int8 weights in fragment order: lo = row g {0,1,8,9}, hi = row g + 8. The byte weight 64 leaves
+    // (sum + 4) / 4 - 128 in byte 1 of the dot product, so no shift, mask or sign fix is needed.
+    __device__ __forceinline__ void decode_s8(const uint32_t (&w)[NW], uint32_t& lo, uint32_t& hi) const {
+        uint32_t n[3]; normalize(w, n);
+        auto q = [](uint32_t st) { return __dp4a(st * 0x83DCD12Du, 0x40404040u, 0x8100u); };
+        auto pack = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return __byte_perm(__byte_perm(a, b, 0x0051), __byte_perm(c, d, 0x0051), 0x5410); };
+        lo = pack(q(state<0>(n)), q(state<1>(n)), q(state<2>(n)), q(state<3>(n)));
+        hi = pack(q(state<4>(n)), q(state<5>(n)), q(state<6>(n)), q(state<7>(n)));
+    }
+};
 
 } // namespace ember::exl3

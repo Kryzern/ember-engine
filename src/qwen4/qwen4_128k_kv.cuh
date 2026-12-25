@@ -22,6 +22,7 @@ constexpr int kKvSplits     = 32;    // 64 concurrent CTAs saturating all 70 SMs
 // Each prefill group routes from its FIRST query, never a future token.
 constexpr int kRouteSpan = 16;
 constexpr int kRouteGroups = 64 / kRouteSpan;
+constexpr int kRouteRows   = 8; // per-row routing scratch for the widest verification batch
 static_assert(kRouteGroups >= 3 && kRouteSpan % 8 == 0 && 64 % kRouteSpan == 0);
 
 struct Qwen4Kv128K {
@@ -74,8 +75,8 @@ struct Qwen4Kv128K {
         if (!av(&d_idx_kq,   (size_t)10 * max_blks * 128))              return false;
         if (!av(&d_idx_ks,   (size_t)10 * max_blks * 2))                return false;
         if (!av(&d_idx_qk_m, (size_t)m_max * 640 * 4))                  return false;
-        if (!av(&d_sel_blk,  (size_t)kRouteGroups * kIdxTopBlocks * 4)) return false;
-        if (!av(&d_blk_sc,   (size_t)kRouteGroups * max_blks * 4))      return false;
+        if (!av(&d_sel_blk,  (size_t)kRouteRows * kIdxTopBlocks * 4)) return false;
+        if (!av(&d_blk_sc,   (size_t)kRouteRows * max_blks * 4))      return false;
         size_t part_slots = std::max((size_t)m_max * 16 * 8, (size_t)8 * 16 * kKvSplits);
         if (!av(&d_part_o,    part_slots * 256 * 4))                    return false;
         if (!av(&d_part_ml,   part_slots * 2 * 4))                      return false;

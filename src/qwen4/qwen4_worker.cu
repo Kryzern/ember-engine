@@ -1,3 +1,5 @@
+#include <cstring>
+#include <initializer_list>
 // Ember Qwen4-35B-A3B v3 CUDA-GRAPHED + VECTORIZED REAL-WEIGHT STREAMING WORKER
 //
 // Upgrades over v1 (29 tok/s -> target 100-150+ tok/s raw real weights!):
@@ -10,6 +12,8 @@
 #include "qwen4_mtp_spec.cuh"
 #include "qwen4_128k_kv.cuh"
 #include "qwen4_prefill32.cuh"
+#include "qwen4_prefill_wide.cuh"
+#include "qwen4_dflash2.cuh"
 #include "qwen4_vision.cuh"
 #include "qwen4_expert_stats.cuh"
 #include <algorithm>
@@ -407,6 +411,16 @@ __global__ void q4_argmax_final_kernel(const float* __restrict__ bv, const int32
     *out_id = mi;
 }
 
+__global__ void q4_nop_kernel() {}
+
+// Reads `bytes` at `p` so the next kernel finds them in L2. Grid: blocks of 256 threads.
+__global__ void q4_touch_kernel(const void* __restrict__ p, size_t bytes, int* sink) {
+    const size_t n = bytes >> 5, step = (size_t)gridDim.x * 256;
+    int a = 0;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += step) a |= __ldg(static_cast<const int*>(p) + i * 8);
+    if (a == 0x7fffffff && sink) *sink = a;   // keeps the loads alive
+}
+
 struct GraphedQwen4Runner {
     Qwen4Engine        base;
     Qwen4Kv128K        kv128;
@@ -512,6 +526,7 @@ struct GraphedQwen4Runner {
     // M_VER = 3 (1 confirmed + 2 MTP drafts -> verified optimal vs M_VER=4!)
     // M_PRE = 64 (64-token m16n8k16 MMA batched prefill CUDA Graph)
     static constexpr int M_VER = 3;
+    static constexpr int V_MAX = 8; // widest verification batch the scratch can hold
     static constexpr int M_PRE = kPrefillM;
     cudaGraph_t     g_verify5 = nullptr, g_prefill8 = nullptr, g_prefill32_gpu = nullptr, g_round3 = nullptr, g_rb1 = nullptr, g_rb2 = nullptr;
     cudaGraphExec_t ex_verify5 = nullptr, ex_prefill8 = nullptr, ex_prefill32_gpu = nullptr, ex_round3 = nullptr, ex_rb1 = nullptr, ex_rb2 = nullptr;
@@ -535,6 +550,44 @@ struct GraphedQwen4Runner {
         bool valid() const { return !tokens.empty() && !gdn_S.empty(); }
     };
     PrefixSnapshot snap_prefill, snap_postgen;
+
+    // Wide prefill: one device pool. The attention and routed-expert scratch share
+    // the tail region because they are never live at the same time.
+    struct Wide {
+        bool ready = false;
+        uint8_t* pool = nullptr;
+        size_t bytes = 0;
+        cudaGraphExec_t ex = nullptr;
+        int *rows = nullptr, *toks = nullptr;
+        uint16_t* emb = nullptr;
+        float *ple = nullptr, *X = nullptr, *Xn = nullptr, *pXn = nullptr, *Xn_sc = nullptr, *gr = nullptr, *post = nullptr, *h = nullptr;
+        int8_t* Xn_q = nullptr;
+        half *xr = nullptr, *xr2 = nullptr, *mx = nullptr;
+        float* taps = nullptr;
+        float *sk2 = nullptr, *shg = nullptr, *rtr = nullptr, *w = nullptr, *iqk = nullptr, *blk_sc = nullptr;
+        uint8_t* want = nullptr; int cold_blocks = 0; // one-layer mirror of positions older than the device ring
+        uint32_t *ckq = nullptr, *cvq = nullptr; half *cks = nullptr, *cvs = nullptr;
+        int *ids = nullptr, *sel = nullptr, *eid = nullptr, *cnt = nullptr, *flat = nullptr, *nu = nullptr;
+        float *qkv = nullptr, *nc = nullptr, *z = nullptr, *y = nullptr, *q = nullptr, *gate = nullptr;
+        float *po = nullptr, *pml = nullptr, *glog = nullptr, *beta = nullptr;
+        float *mg = nullptr, *mu = nullptr, *my = nullptr;
+    } wd;
+    // DFlash2 mode (EMBER_DFLASH2=<dir>): replaces the MTP block with an eight-token block drafter.
+    DFlash2 df;
+    bool use_df = false, has_batch = false;
+    int  dbg_layers = 40;
+    float *d_taps_m = nullptr;
+    int *d_nacc = nullptr, *d_ctx_pos = nullptr;
+    cudaGraphExec_t ex_df_ctx = nullptr, ex_df_tail = nullptr;
+    struct DfWidth { cudaGraphExec_t round = nullptr; float ms = 0; } dfw[V_MAX + 1];
+    cudaGraphExec_t ex_df_settle = nullptr;
+    bool lazy_state = false; // recording a drafter round: S is advanced by the next round's step, not by this one
+    int  df_half = 0;        // which half of the replay logs the coming round writes
+    bool df_pending = false; // the last round's rollback and drafter context are still owed
+    float df_surv[V_MAX] = {1, .85f, .7f, .55f, .45f, .35f, .28f, .22f}; // running P(at least i+1 tokens accepted)
+    int   df_force = 0;
+
+    static constexpr int kWideMinRows = 65; // shorter tails go through the 64-token graph
     int            peak_pos_since_reset = 0;
     PleGpuMeta     *d_ple_meta = nullptr;
     int64_t        *d_ple_hist = nullptr; // [2]
@@ -816,11 +869,16 @@ struct GraphedQwen4Runner {
         q4_argmax_final_kernel<<<1, 1, 0, stream>>>(d_am_val, d_am_idx, d_best_id, 256);
     }
 
+    bool hc_touch = std::getenv("EMBER_WARM") != nullptr;
+    const bool one_stream = std::getenv("EMBER_ONE_STREAM") != nullptr;
+    cudaStream_t stream3 = nullptr; cudaEvent_t ev_touch = nullptr;
     inline void fork_s2() {
+        if (one_stream) return;
         cudaEventRecord(ev_fork, stream);
         cudaStreamWaitEvent(stream2, ev_fork, 0);
     }
     inline void join_s2() {
+        if (one_stream) return;
         cudaEventRecord(ev_join, stream2);
         cudaStreamWaitEvent(stream, ev_join, 0);
     }
@@ -856,25 +914,39 @@ struct GraphedQwen4Runner {
         }
     }
 
+    // Memory is mostly idle while the small kernels run: read weights the next kernels need into L2 meanwhile.
+    // Changes timing only, never results.
+    struct Warm { const void* p; size_t bytes; };
+    static Warm warm_of(const Exl3LinearPtrs& p, size_t K, size_t N) { return {p.trellis, K * N * p.w16 / 128}; }
+    inline void warm(std::initializer_list<Warm> list) {
+        if (!hc_touch || !list.size()) return;
+        cudaEventRecord(ev_touch, stream);
+        cudaStreamWaitEvent(stream3, ev_touch, 0);
+        for (const Warm& w : list) if (w.p) q4_touch_kernel<<<140, 256, 0, stream3>>>(w.p, w.bytes, nullptr);
+    }
+
     template <int M>
-    inline void run_gr_m(const GrPtrs& g) {
-        q4_grouped_rmsnorm_i8_m_kernel<M><<<dim3(4, M), 256, 0, stream>>>(d_X_m, g.hc_norm, d_Xn_m, d_Xn_q_m, d_Xn_sc_m, 1e-6f);
-        q4_hc8_down_silu_dp4a_m_kernel<M><<<g.inject ? 260 : 256, 128, 0, stream>>>(g.down_q, g.down_sc, g.inject, d_Xn_m, d_Xn_q_m, d_Xn_sc_m, d_gr_t_m, d_post_m);
-        q4_hc8_up_mix_dp4a_m_kernel<M><<<2048 / 8, 256, 0, stream>>>(g.up_q, g.up_sc, d_gr_t_m, d_Xn_m, d_h_m);
+    inline void run_gr_m(const GrPtrs& g, std::initializer_list<Warm> next = {}) {
+        warm({{g.up_q, (size_t)8192 * 256}});
+        warm(next);
+        half* t = reinterpret_cast<half*>(d_gr_t_m); float* gates = d_gr_t_m + 8 * 256;
+        q4v_hc_norm_kernel<M><<<dim3(4, M), 256, 0, stream>>>(d_X_m, g.hc_norm, g.inject, d_Xn_m, d_Xn_q_m, d_Xn_sc_m, gates);
+        q4v_hc_down_kernel<M><<<g.inject ? 257 : 256, 128, 0, stream>>>(g.down_q, g.down_sc, d_Xn_q_m, d_Xn_sc_m, gates, t, d_post_m);
+        q4v_hc_up_kernel<M><<<128, 128, 0, stream>>>(g.up_q, g.up_sc, t, d_Xn_m, d_h_m);
     }
 
     template <int M>
     void record_40_layers_m(bool include_head = true, bool save_rollback = true, bool bak_already_started = false) {
         if (save_rollback && !bak_already_started) {
             // Snapshot GDN + PLE recurrent states INSIDE the graph (0 host API overhead!)
-            cudaMemcpyAsync(d_gdn_S_bak,    base.d_gdn_S,    (size_t)30 * 32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, stream);
+            if (d_gdn_S_bak) cudaMemcpyAsync(d_gdn_S_bak,    base.d_gdn_S,    (size_t)30 * 32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, stream);
             cudaMemcpyAsync(d_gdn_conv_bak, base.d_gdn_conv, (size_t)30 * 8192 * 4 * 4,       cudaMemcpyDeviceToDevice, stream);
             cudaMemcpyAsync(d_ple_conv_bak, base.d_ple_conv, (size_t)8192 * 10 * 4,           cudaMemcpyDeviceToDevice, stream);
         }
 
         q4_expand_streams_m_kernel<M><<<dim3(2048 / 256, M), 256, 0, stream>>>(d_emb_m, d_X_m);
 
-        for (int i = 0; i < 40; ++i) {
+        for (int i = 0; i < dbg_layers; ++i) {
             const auto& ly = L[i];
             if (i == 0 && bak_already_started) {
                 // Join async GDN+PLE backup right before Layer 0 GDN modifies state!
@@ -892,24 +964,32 @@ struct GraphedQwen4Runner {
                 q4_ple_dilated_conv_add_m_kernel<M><<<8192 / 256, 256, 0, stream>>>(d_X_m, d_Xn_m, d_ple_nc_m, base.d_ple_conv, ly.ple_conv1d);
             }
 
-            run_gr_m<M>(ly.attn_hc);
+            if (ly.is_qsa) run_gr_m<M>(ly.attn_hc, {warm_of(ly.qsa_q, 2048, 8192), warm_of(ly.qsa_k, 2048, 512), warm_of(ly.qsa_v, 2048, 512)});
+            else           run_gr_m<M>(ly.attn_hc, {warm_of(ly.gdn_qkv, 2048, 8192), warm_of(ly.gdn_z, 2048, 4096)});
+            if (use_df && tap_slot(i) >= 0) q4w_tap_kernel<<<dim3(8, M), 256, 0, stream>>>(d_h_m, d_taps_m, tap_slot(i), nullptr);
             if (!ly.is_qsa) {
                 // PARALLEL FORK + HIGH-OCCUPANCY SPLIT-K (256 blocks = 3.66 blocks/SM matching lm_head's 727 GB/s!)
                 fork_s2();
                 run_exl3_m<M>(ly.gdn_qkv, d_h_m, d_qkv_m, 2048, 8192, 4);
+                const size_t log_rows = (size_t)ly.gdn_i * (lazy_state ? V_MAX : M), half_rows = (size_t)30 * V_MAX;
+                const int* owed = lazy_state ? d_nacc : nullptr;
                 q4_gdn_conv1d_silu_m_kernel<M><<<8192 / 256, 256, 0, stream>>>(
                     base.d_gdn_conv + (size_t)ly.gdn_i * 8192 * 4, ly.gdn_conv, d_qkv_m,
                     save_rollback ? (d_rep_raw_qkv + (size_t)ly.gdn_i * M * 8192) : nullptr,
-                    save_rollback ? (d_rep_qkv + (size_t)ly.gdn_i * M * 8192) : nullptr);
+                    save_rollback ? (d_rep_qkv + log_rows * 8192) : nullptr, nullptr, owed, half_rows * 8192);
 
+                warm({warm_of(ly.gdn_o, 4096, 2048)});
                 run_exl3_m<M>(ly.gdn_z, d_h_m, d_z_m, 2048, 4096, 8, nullptr, nullptr, stream2, d_xrot_m2, d_splitk_m2);
                 q4_gdn_ab_gates_fused_m_kernel<M><<<dim3(32, M), 128, 0, stream2>>>(
                     ly.gdn_a, ly.gdn_b, d_h_m, ly.gdn_A_log, ly.gdn_dt_bias, d_glog_m, d_beta_m,
-                    save_rollback ? (d_rep_gl + (size_t)ly.gdn_i * M * 32) : nullptr,
-                    save_rollback ? (d_rep_bt + (size_t)ly.gdn_i * M * 32) : nullptr);
+                    save_rollback ? (d_rep_gl + log_rows * 32) : nullptr,
+                    save_rollback ? (d_rep_bt + log_rows * 32) : nullptr, owed, half_rows * 32);
                 join_s2();
 
-                q4_gdn_step_m_strided_kernel<M><<<dim3(16, 32), 128, 0, stream>>>(
+                if (lazy_state) q4v_gdn_lazy_step_kernel<M><<<dim3(16, 32), 128, 0, stream>>>(
+                    base.d_gdn_S + (size_t)ly.gdn_i * 32 * 128 * 128, d_qkv_m, d_glog_m, d_beta_m, d_attn_y_m,
+                    d_rep_qkv + log_rows * 8192, d_rep_gl + log_rows * 32, d_rep_bt + log_rows * 32, half_rows * 8192, half_rows * 32, d_nacc);
+                else q4_gdn_step_m_strided_kernel<M><<<dim3(16, 32), 128, 0, stream>>>(
                     base.d_gdn_S + (size_t)ly.gdn_i * 32 * 128 * 128, d_qkv_m, d_glog_m, d_beta_m, d_attn_y_m);
                 q4_gdn_gated_rmsnorm_rot_in_m_kernel<M><<<dim3(32, M), 32, 0, stream>>>(
                     d_attn_y_m, d_z_m, ly.gdn_norm, ly.gdn_o.suh, d_xrot_m, 1e-6f);
@@ -930,6 +1010,7 @@ struct GraphedQwen4Runner {
 
                 fork_s2();
                 run_exl3_m<M>(ly.qsa_q, d_h_m, d_qkv_m, 2048, 8192, 4);
+                warm({warm_of(ly.qsa_o, 4096, 2048)});
 
                 q4_pair_rot_in_m_opt_gate_kernel<M><<<dim3(2048 / 128, 2 * M), 32, 0, stream2>>>(
                     d_h_m, ly.qsa_k.suh, ly.qsa_v.suh, d_xrot_m2, d_xrot_m2 + (size_t)M * 2048, 2048);
@@ -961,11 +1042,11 @@ struct GraphedQwen4Runner {
                 run_exl3_m<M>(ly.qsa_o, nullptr, nullptr, 4096, 2048, 16, d_X_m, d_post_m, stream, d_xrot_m, d_splitk_m, true);
             }
 
-            run_gr_m<M>(ly.mlp_hc);
+            run_gr_m<M>(ly.mlp_hc, {warm_of(ly.sh_g, 2048, 512), warm_of(ly.sh_u, 2048, 512), warm_of(ly.sh_d, 512, 2048), Warm{ly.mlp_gate, (size_t)256 * 2048 * 2}});
 
             // PARALLEL FORK: stream runs Routed MoE; stream2 runs Shared Expert IN PARALLEL!
             fork_s2();
-            q4_f16_matvec_m_vec8_kernel<M, 0><<<256 / 8, 256, 0, stream>>>(ly.mlp_gate, d_h_m, d_rtr_m, 256, 2048, 1.0f);
+            q4w_router_kernel<<<dim3(16, (M + 7) / 8), 256, 0, stream>>>(ly.mlp_gate, d_h_m, d_rtr_m, M, nullptr);
             q4_router_topk_dedup_m_kernel<M><<<1, M * 32, 0, stream>>>(d_rtr_m, d_topk_ids_m, d_topk_w_m, d_u_eid, d_u_cnt, d_u_flat, d_n_unique);
             if (d_ecnt) q4_expert_count_kernel<<<1, M * 8, 0, stream>>>(d_topk_ids_m, d_topk_w_m, M, i, d_ecnt, d_ewsum);
             q4_moe16_gu_rot_in_m_kernel<M><<<dim3(2048 / 128, 16 * M), 32, 0, stream>>>(d_h_m, ly.d_eg_suh, ly.d_eu_suh, d_topk_ids_m, d_moe_xrot_m);
@@ -994,8 +1075,9 @@ struct GraphedQwen4Runner {
             q4_sh_d_moe_reduce_gr_apply_m_kernel<M><<<dim3(16, M), 32, 0, stream>>>(d_splitk_m2, ly.sh_d.svh, d_sh_gate_m, d_moe_y_m, d_topk_w_m, d_post_m, d_X_m, 8);
         }
 
+        if (hc_touch) { cudaEventRecord(ev_touch, stream3); cudaStreamWaitEvent(stream, ev_touch, 0); }
         if (include_head) {
-            run_gr_m<M>(final_hc);
+            const bool keep = hc_touch; hc_touch = false; run_gr_m<M>(final_hc); hc_touch = keep;
             run_exl3_m<M>(lm_head, d_h_m, d_logits_m, 2048, 248320, 1);
             q4_argmax_m_block_kernel<<<dim3(256, M), 256, 0, stream>>>(d_logits_m, d_am_val_m, d_am_idx_m, 248320);
             q4_argmax_m_final_kernel<<<M, 1, 0, stream>>>(d_am_val_m, d_am_idx_m, d_best_ids_m, 256);
@@ -1056,6 +1138,7 @@ struct GraphedQwen4Runner {
             }
 
             run_gr_m64(ly.attn_hc);
+            if (use_df && tap_slot(i) >= 0) q4w_tap_kernel<<<dim3(8, M_PRE), 256, 0, stream>>>(d_h_m, d_taps_m, tap_slot(i), nullptr);
             if (!ly.is_qsa) {
                 fork_s2();
                 run_exl3_m64(ly.gdn_qkv, d_h_m, d_qkv_m, 2048, 8192, 1);
@@ -1156,6 +1239,595 @@ struct GraphedQwen4Runner {
         }
     }
 
+    bool alloc_wide(int max_blks) {
+        constexpr size_t W = kWideM;
+        auto layout = [&](uint8_t* base_ptr) {
+            size_t off = 0;
+            auto take = [&](auto*& p, size_t n) {
+                p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(base_ptr + off);
+                off = (off + n * sizeof(*p) + 255) & ~size_t(255);
+            };
+            take(wd.rows, 1); take(wd.nu, 1); take(wd.toks, W); take(wd.taps, W * kTapLayers * 2048);
+            take(wd.emb, W * 2048); take(wd.ple, W * 2048);
+            take(wd.X, W * 8192); take(wd.Xn, (size_t)kWideHc * 8192); take(wd.Xn_q, (size_t)kWideHc * 8192); take(wd.Xn_sc, (size_t)kWideHc * 256);
+            take(wd.gr, (size_t)kWideHc * 256); take(wd.post, W * 4); take(wd.h, W * 2048);
+            take(wd.xr, W * 4096); take(wd.xr2, W * 4096); take(wd.sk2, W * 2048);
+            take(wd.shg, W); take(wd.rtr, W * 256); take(wd.w, W * 8); take(wd.ids, W * 8); take(wd.iqk, W * 640);
+            take(wd.eid, kWideChunks); take(wd.cnt, kWideChunks); take(wd.flat, kWideChunks * kWideC);
+            take(wd.sel, (size_t)kWideRoutes * kIdxTopBlocks); take(wd.blk_sc, (size_t)kWideRoutes * max_blks);
+            const size_t shared = off;
+            take(wd.qkv, W * 8192); take(wd.nc, W * 8192); take(wd.pXn, W * 8192);
+            const size_t ple_end = off;
+            const size_t after_qkv = shared + ((W * 8192 * 4 + 255) & ~size_t(255));
+            off = after_qkv; // nc is only live inside the PLE block, z..beta only after it
+            take(wd.z, W * 4096); take(wd.y, W * 4096); wd.q = wd.y; take(wd.gate, W * 4096);
+            take(wd.po, W * 16 * kWideSplits * 256); take(wd.pml, W * 16 * kWideSplits * 2);
+            take(wd.glog, W * 32); take(wd.beta, W * 32);
+            wd.cold_blocks = std::max(0, max_blks - kHotKvLen / kIdxCompRatio);
+            const size_t ct = (size_t)wd.cold_blocks * kIdxCompRatio;
+            take(wd.want, wd.cold_blocks); take(wd.ckq, ct * 64); take(wd.cvq, ct * 64); take(wd.cks, ct * 16); take(wd.cvs, ct * 16);
+            size_t end = std::max(off, ple_end);
+            off = shared;
+            take(wd.mx, W * 16 * 2048); take(wd.mg, W * 8 * 512); take(wd.mu, W * 8 * 512); { half* my = nullptr; take(my, W * 8 * 2048); wd.my = reinterpret_cast<float*>(my); }
+            return std::max(end, off);
+        };
+        wd.bytes = layout(nullptr);
+        if (cudaMalloc(&wd.pool, wd.bytes) != cudaSuccess) { wd.pool = nullptr; return false; }
+        cudaMemset(wd.pool, 0, wd.bytes);
+        layout(wd.pool);
+        return true;
+    }
+
+    // One EXL3 matmul over the wide batch. fused: Hadamard + svh applied in the kernel.
+    // INT8 tensor-core projection: rotates `x` (fp32) or takes `xh` (fp16, already rotated), quantizes into `buf`.
+    inline void run_q8_wide(const Exl3LinearPtrs& p, const float* x, const half* xh, half* buf, float* out, int K_dim, int N_dim,
+                            cudaStream_t st, float* fuse_X = nullptr) {
+        constexpr int W = kWideM;
+        int8_t* q = reinterpret_cast<int8_t*>(buf);
+        float* sc = reinterpret_cast<float*>(q + (size_t)W * K_dim);
+        if (x) q4w_rot_in_q8_kernel<<<dim3(K_dim / kQSeg, W), 128, 0, st>>>(x, p.suh, q, sc, K_dim, wd.rows);
+        else   q4w_half_to_q8_kernel<<<dim3(K_dim / kQSeg, W), 128, 0, st>>>(xh, q, sc, K_dim, wd.rows);
+        const dim3 grid(N_dim / 128, 1, W / kWideDenseTok);
+        #define WIDE_Q8(W16, K, H) case W16: q4w_exl3_q8_kernel<K, H, kWideDenseTok><<<grid, 256, 0, st>>>(q, sc, p.trellis, p.svh, out, K_dim, N_dim, fuse_X, fuse_X ? wd.post : nullptr, wd.rows); break;
+        switch (p.w16) {
+            WIDE_Q8(48, 3, false) WIDE_Q8(56, 3, true) WIDE_Q8(64, 4, false) WIDE_Q8(80, 5, false)
+            WIDE_Q8(96, 6, false) WIDE_Q8(112, 7, false) WIDE_Q8(128, 8, false)
+            default: std::fprintf(stderr, "[wide] unsupported width %d\n", p.w16); break;
+        }
+        #undef WIDE_Q8
+    }
+    inline float* wd_msc() { return reinterpret_cast<float*>(reinterpret_cast<int8_t*>(wd.mx) + (size_t)kWideM * 16 * 2048); }
+    inline void wide_moe_gu(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        int8_t* q = reinterpret_cast<int8_t*>(wd.mx);
+        q4w_moe16_rot_in_q8_kernel<<<16 * W, 512, 0, stream>>>(wd.h, ly.d_eg_suh, ly.d_eu_suh, wd.ids, q, wd_msc(), wd.rows);
+        q4w_expert_q8_kernel<false><<<dim3(4, 1, 2 * kWideChunks), 256, 0, stream>>>(
+            q, wd_msc(), ly.d_eg_tr, ly.d_eg_svh, ly.d_eu_tr, ly.d_eu_svh, wd.eid, wd.cnt, wd.flat, wd.nu, wd.mg, wd.mu, ly.d_ek, ly.exp_w16 / 8);
+    }
+    inline void wide_moe_down(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        int8_t* q = reinterpret_cast<int8_t*>(wd.mx);
+        q4w_moe8_swiglu_rot_in_q8_kernel<<<8 * W, 128, 0, stream>>>(wd.mg, wd.mu, ly.d_ed_suh, wd.ids, q, wd_msc(), wd.rows);
+        q4w_expert_q8_kernel<true><<<dim3(16, 1, kWideChunks), 256, 0, stream>>>(
+            q, wd_msc(), ly.d_ed_tr, ly.d_ed_svh, nullptr, nullptr, wd.eid, wd.cnt, wd.flat, wd.nu, wd.my, nullptr, ly.d_ek, ly.exp_w16 / 8);
+    }
+    inline void wide_gdn_step(const LayerPtrs& ly) {
+        float* S = base.d_gdn_S + (size_t)ly.gdn_i * 32 * 128 * 128;
+        q4w_gdn_mma_kernel<<<dim3(2, 32), 128, 0, stream>>>(S, wd.qkv, wd.glog, wd.beta, wd.y, wd.rows);
+    }
+
+    inline void run_exl3_wide(const Exl3LinearPtrs& p, half* xrot, float* out, int K_dim, int N_dim,
+                              cudaStream_t st, bool fused = true, float* fuse_X = nullptr) {
+        const dim3 grid(N_dim / 128, 1, kWideM / 64);
+        const float* post = fuse_X ? wd.post : nullptr;
+        #define WIDE_GEMM(W16, K, H) case W16: \
+            if (fused) exl3_gemm_mma_m64_f16svh_kernel<K, 2, true,  H><<<grid, 256, 0, st>>>(xrot, p.trellis, p.svh, out, K_dim, N_dim, 1, fuse_X, post, wd.rows); \
+            else       exl3_gemm_mma_m64_f16svh_kernel<K, 2, false, H><<<grid, 256, 0, st>>>(xrot, p.trellis, nullptr, out, K_dim, N_dim, 1, nullptr, nullptr, wd.rows); \
+            break;
+        switch (p.w16) {
+            WIDE_GEMM(48, 3, false) WIDE_GEMM(56, 3, true) WIDE_GEMM(64, 4, false) WIDE_GEMM(80, 5, false)
+            WIDE_GEMM(96, 6, false) WIDE_GEMM(112, 7, false) WIDE_GEMM(128, 8, false)
+            default: std::fprintf(stderr, "[wide] unsupported width %d\n", p.w16); break;
+        }
+        #undef WIDE_GEMM
+    }
+
+    inline void run_gr_wide(const GrPtrs& g) {
+        constexpr int H = kWideHc;
+        int8_t* tq = reinterpret_cast<int8_t*>(wd.gr + H * 8);
+        for (int t0 = 0; t0 < kWideM; t0 += H) {
+            q4w_hc_norm_kernel<<<dim3(4, H), 256, 0, stream>>>(wd.X, g.hc_norm, wd.Xn, wd.Xn_q, wd.Xn_sc, t0, wd.rows);
+            q4w_hc_down_kernel<<<(g.inject ? 9 : 8) * (H / 32), 256, 0, stream>>>(g.down_q, g.down_sc, g.inject, wd.Xn, wd.Xn_q, wd.Xn_sc, tq, wd.gr, wd.post + (size_t)t0 * 4, t0, wd.rows);
+            q4w_hc_up_kernel<<<dim3(128, H / 64), 128, 0, stream>>>(g.up_q, g.up_sc, tq, wd.gr, wd.Xn, wd.h + (size_t)t0 * 2048, t0, wd.rows);
+        }
+    }
+
+    void wide_ple(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        q4_f16_gemm_mma_m64_kernel<4, 8><<<dim3(8192 / 64, W / 64), 128, 0, stream>>>(ly.ple_key_proj, wd.ple, wd.qkv, 8192, 2048);
+        q4_f16_gemm_mma_m64_kernel<2, 8><<<dim3(2048 / 32, W / 64), 64,  0, stream>>>(ly.ple_val_proj, wd.ple, wd.h, 2048, 2048);
+        q4_grouped_rmsnorm_m_kernel<false, true, W><<<dim3(4, W), 256, 0, stream>>>(wd.X,   ly.ple_norm_q, wd.pXn,  1e-6f);
+        q4_grouped_rmsnorm_m_kernel<false, true, W><<<dim3(4, W), 256, 0, stream>>>(wd.qkv, ly.ple_norm_k, wd.qkv, 1e-6f);
+        q4_ple_gate_m_kernel<W><<<dim3(4, W), 256, 0, stream>>>(wd.pXn, wd.qkv, wd.h, wd.pXn);
+        q4_grouped_rmsnorm_m_kernel<false, true, W><<<dim3(4, W), 256, 0, stream>>>(wd.pXn, ly.ple_norm_conv, wd.nc, 1e-6f);
+        q4_ple_dilated_conv_add_m_kernel<W><<<8192 / 256, 256, 0, stream>>>(wd.X, wd.pXn, wd.nc, base.d_ple_conv, ly.ple_conv1d, wd.rows);
+    }
+
+    void wide_gdn(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        fork_s2();
+        run_q8_wide(ly.gdn_qkv, wd.h, nullptr, wd.xr, wd.qkv, 2048, 8192, stream);
+        q4_gdn_conv1d_silu_m_kernel<W><<<8192 / 256, 256, 0, stream>>>(
+            base.d_gdn_conv + (size_t)ly.gdn_i * 8192 * 4, ly.gdn_conv, wd.qkv, nullptr, nullptr, wd.rows);
+        run_q8_wide(ly.gdn_z, wd.h, nullptr, wd.xr2, wd.z, 2048, 4096, stream2);
+        q4w_gdn_ab_kernel<<<W / 8, 256, 0, stream2>>>(ly.gdn_a, ly.gdn_b, wd.h, ly.gdn_A_log, ly.gdn_dt_bias, wd.glog, wd.beta, wd.rows);
+        join_s2();
+        wide_gdn_step(ly);
+        q4_gdn_gated_rmsnorm_rot_in_m_kernel<W><<<dim3(32, W), 32, 0, stream>>>(wd.y, wd.z, ly.gdn_norm, ly.gdn_o.suh, wd.xr, 1e-6f);
+        run_q8_wide(ly.gdn_o, nullptr, wd.xr, wd.xr2, nullptr, 4096, 2048, stream, wd.X);
+    }
+
+    void wide_qsa(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        const size_t qi = (size_t)ly.qsa_i, hl = (size_t)kv128.hot_len, ms = (size_t)kv128.max_seq;
+        const int max_blks = (kv128.max_seq + kIdxCompRatio - 1) / kIdxCompRatio;
+        uint32_t *hkq = kv128.d_hot_kq + qi * hl * 64, *hvq = kv128.d_hot_vq + qi * hl * 64;
+        half     *hks = kv128.d_hot_ks + qi * hl * 16, *hvs = kv128.d_hot_vs + qi * hl * 16;
+        const bool arch = kv128.d_ram_kq != nullptr;
+        uint32_t *rkq = arch ? kv128.d_ram_kq + qi * ms * 64 : nullptr, *rvq = arch ? kv128.d_ram_vq + qi * ms * 64 : nullptr;
+        half     *rks = arch ? kv128.d_ram_ks + qi * ms * 16 : nullptr, *rvs = arch ? kv128.d_ram_vs + qi * ms * 16 : nullptr;
+        int8_t*   ikq = kv128.d_idx_kq + qi * max_blks * 128;
+        half*     iks = kv128.d_idx_ks + qi * max_blks;
+
+        fork_s2();
+        run_q8_wide(ly.qsa_q, wd.h, nullptr, wd.xr, wd.qkv, 2048, 8192, stream);
+        q4w_pair_rot_in_kernel<<<dim3(16, 2 * W / 8), 256, 0, stream2>>>(wd.h, ly.qsa_k.suh, ly.qsa_v.suh, wd.xr2, wd.xr2 + (size_t)W * 2048, 2048, W, wd.rows);
+        run_exl3_wide(ly.qsa_k, wd.xr2, wd.z, 2048, 512, stream2);
+        run_exl3_wide(ly.qsa_v, wd.xr2 + (size_t)W * 2048, wd.z + (size_t)W * 512, 2048, 512, stream2);
+        q4_exl3_rot_in_m_f16suh_kernel<<<dim3(2048 / 128, W), 32, 0, stream2>>>(wd.h, ly.qsa_idx_qk.suh, wd.xr2, 2048);
+        run_exl3_wide(ly.qsa_idx_qk, wd.xr2, wd.iqk, 2048, 640, stream2);
+        q4_qsa_idx_prep_m_kernel<W><<<dim3(5, W), 32, 0, stream2>>>(wd.iqk, ly.qsa_idx_qln, ly.qsa_idx_kln, ikq, iks, d_pos, 1e-6f, wd.rows);
+        q4_qsa_idx_score_m_kernel<kWideRoutes, kRouteSpan><<<dim3(16, kWideRoutes), 256, 0, stream2>>>(wd.iqk, ikq, iks, wd.blk_sc, d_pos, max_blks);
+        q4_qsa_idx_select_top_m_kernel<kWideRoutes, kRouteSpan><<<kWideRoutes, 256, 0, stream2>>>(wd.blk_sc, wd.sel, d_pos, max_blks);
+        if (arch) {
+            cudaMemsetAsync(wd.want, 0, wd.cold_blocks, stream2);
+            q4w_cold_mark_kernel<<<kWideRoutes, 256, 0, stream2>>>(wd.sel, wd.want, d_pos, wd.rows, kHotKvLen);
+            q4w_cold_gather_kernel<<<(wd.cold_blocks + 63) / 64, 128, 0, stream2>>>(wd.want, wd.cold_blocks, rkq, rks, rvq, rvs, wd.ckq, wd.cks, wd.cvq, wd.cvs, d_pos, wd.rows, kHotKvLen);
+        }
+        join_s2();
+
+        q4_qsa_prep_qkv_q4_m_kernel<W, kHotKvMask><<<dim3(18, W), 32, 0, stream>>>(
+            wd.qkv, wd.z, wd.z + (size_t)W * 512, ly.qsa_q_norm, ly.qsa_k_norm, wd.q, wd.gate,
+            hkq, hks, hvq, hvs, rkq, rks, rvq, rvs, d_pos, 1e-6f, wd.rows);
+        const dim3 ag(2 * kWideSplits, W / 8);
+        if (arch) q4_qsa_attn_q4_tc_prefill64_kernel<kHotKvLen, kHotKvMask, W, kWideSplits, true><<<ag, 512, 0, stream>>>(
+            wd.q, hkq, hks, hvq, hvs, wd.ckq, wd.cks, wd.cvq, wd.cvs, nullptr, wd.po, wd.pml, d_pos, wd.sel, wd.rows);
+        else q4_qsa_attn_q4_tc_prefill64_kernel<kHotKvLen, kHotKvMask, W, kWideSplits><<<ag, 512, 0, stream>>>(
+            wd.q, hkq, hks, hvq, hvs, nullptr, nullptr, nullptr, nullptr, nullptr, wd.po, wd.pml, d_pos, wd.sel, wd.rows);
+        q4_qsa_attn_q8_128k_reduce_m_kernel<W, kWideSplits><<<dim3(16, W), 32, 0, stream>>>(wd.po, wd.pml, wd.gate, ly.qsa_o.suh, wd.xr, nullptr);
+        run_q8_wide(ly.qsa_o, nullptr, wd.xr, wd.xr2, nullptr, 4096, 2048, stream, wd.X);
+    }
+
+    void wide_moe_routed(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        q4w_router64_kernel<<<dim3(4, W / 8), 256, 0, stream>>>(ly.mlp_gate, wd.h, wd.rtr, wd.rows);
+        q4w_router_topk_kernel<<<W / 8, 256, 0, stream>>>(wd.rtr, wd.ids, wd.w, wd.rows);
+        q4w_dedup_kernel<<<1, 1024, 0, stream>>>(wd.ids, wd.eid, wd.cnt, wd.flat, wd.nu, wd.rows);
+        wide_moe_gu(ly);
+        wide_moe_down(ly);
+    }
+
+    void wide_moe_shared(const LayerPtrs& ly) {
+        constexpr int W = kWideM;
+        q4w_pair_rot_in_kernel<<<dim3(16, 2 * W / 8), 256, 0, stream2>>>(wd.h, ly.sh_g.suh, ly.sh_u.suh, wd.xr2, wd.xr2 + (size_t)W * 2048, 2048, W, wd.rows);
+        q4w_sh_gate_kernel<<<W / 8, 256, 0, stream2>>>(wd.h, ly.sh_gate, wd.shg, wd.rows);
+        run_exl3_wide(ly.sh_g, wd.xr2, wd.sk2, 2048, 512, stream2, false);
+        run_exl3_wide(ly.sh_u, wd.xr2 + (size_t)W * 2048, wd.sk2 + (size_t)W * 512, 2048, 512, stream2, false);
+        q4_sh_reduce_swiglu_rot_in_m_kernel<W><<<dim3(4, W), 32, 0, stream2>>>(wd.sk2, ly.sh_g.svh, wd.sk2 + (size_t)W * 512, ly.sh_u.svh, ly.sh_d.suh, wd.xr2, 1);
+        run_exl3_wide(ly.sh_d, wd.xr2, wd.sk2, 512, 2048, stream2, false);
+    }
+
+    void record_wide() {
+        constexpr int W = kWideM;
+        q4_gather_emb_m_kernel<W><<<dim3(8, W), 256, 0, stream>>>(d_embd_mapped, wd.toks, wd.emb);
+        q4w_ple_lookup_kernel<<<dim3(16, W), 128, 0, stream>>>(
+            static_cast<const uint8_t*>(base.ple_table.d_ram_mapped), d_ple_meta, d_ple_hist, wd.toks, wd.ple, wd.rows);
+        q4_expand_streams_m_kernel<W><<<dim3(2048 / 256, W), 256, 0, stream>>>(wd.emb, wd.X);
+        for (int i = 0; i < 40; ++i) {
+            const auto& ly = L[i];
+            if (ly.has_ple) wide_ple(ly);
+            run_gr_wide(ly.attn_hc);
+            if (tap_slot(i) >= 0) q4w_tap_kernel<<<dim3(8, W), 256, 0, stream>>>(wd.h, wd.taps, tap_slot(i), wd.rows);
+            if (ly.is_qsa) wide_qsa(ly); else wide_gdn(ly);
+            run_gr_wide(ly.mlp_hc);
+            fork_s2();
+            wide_moe_routed(ly);
+            wide_moe_shared(ly);
+            join_s2();
+            q4w_moe_apply_kernel<<<dim3(4, W), 128, 0, stream>>>(wd.sk2, ly.sh_d.svh, wd.shg, reinterpret_cast<const half*>(wd.my), wd.w, wd.post, wd.X, wd.rows);
+        }
+        q4w_advance_kernel<<<1, 1, 0, stream>>>(d_pos, d_ple_hist, wd.toks, d_ple_meta, wd.rows);
+    }
+
+    bool wide_fits(int rows) const {
+        return wd.ready && rows >= kWideMinRows;
+    }
+
+    void prefill_wide_async(const int32_t* toks, int rows) {
+        cudaMemcpyAsync(wd.toks, toks, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(wd.rows, &rows, sizeof(int), cudaMemcpyHostToDevice, stream);
+        cudaGraphLaunch(wd.ex, stream);
+        int64_t t2 = base.hist_t2, t1 = base.hist_t1;
+        for (int m = 0; m < rows; ++m) {
+            if (toks[m] == base.ple_table.eos_token_id) t2 = t1 = base.ple_table.eos_token_id;
+            else { t2 = t1; t1 = toks[m]; }
+        }
+        base.hist_t2 = t2; base.hist_t1 = t1;
+        base.pos += rows;
+        if (base.pos > peak_pos_since_reset) peak_pos_since_reset = base.pos;
+    }
+
+    // Hand the last (up to 16) rows to the code that warms the drafter from d_X_m / d_emb_m.
+    int finish_wide(int rows) {
+        const int keep = std::min(rows, 16);
+        cudaMemcpyAsync(d_X_m,   wd.X   + (size_t)(rows - keep) * 8192, (size_t)keep * 8192 * 4, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(d_emb_m, wd.emb + (size_t)(rows - keep) * 2048, (size_t)keep * 2048 * 2, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(base.d_X, wd.X + (size_t)(rows - 1) * 8192, 8192 * 4, cudaMemcpyDeviceToDevice, stream);
+        cudaStreamSynchronize(stream);
+        return keep;
+    }
+
+    // Logits of the eight rows in d_X_m, outside any graph.
+    void head_rows8() { run_gr_m<8>(final_hc); run_exl3_m<8>(lm_head, d_h_m, d_logits_m, 2048, 248320, 1); cudaStreamSynchronize(stream); }
+
+    // Every kernel of one verification layer (M = 8) and one wide-prefill layer, alone in a graph, microseconds each.
+    void kernel_profile() {
+        constexpr int M = 8, W = kWideM, R = 64;
+        auto kt = [&](const char* name, int per_pass, auto fn) {
+            cudaGraph_t g; cudaGraphExec_t ex;
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            for (int i = 0; i < R; ++i) fn();
+            cudaStreamEndCapture(stream, &g); cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+            cudaGraphLaunch(ex, stream); cudaStreamSynchronize(stream);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < 3; ++k) cudaGraphLaunch(ex, stream);
+            cudaStreamSynchronize(stream);
+            const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count() / (3 * R);
+            std::printf("KPROF %-22s %7.2f us x%3d = %6.2f ms\n", name, us, per_pass, us * per_pass / 1000.f); std::fflush(stdout);
+            cudaGraphExecDestroy(ex); cudaGraphDestroy(g);
+        };
+        const auto &g = L[4], &q = L[3];
+        kt("empty", 1, [&]() { q4_nop_kernel<<<1, 1, 0, stream>>>(); });
+        kt("v.hc(3)", 81, [&]() { run_gr_m<M>(g.attn_hc); });
+        kt("v.gdn.qkv(3)", 30, [&]() { run_exl3_m<M>(g.gdn_qkv, d_h_m, d_qkv_m, 2048, 8192, 4); });
+        kt("v.gdn.conv", 30, [&]() { q4_gdn_conv1d_silu_m_kernel<M><<<32, 256, 0, stream>>>(base.d_gdn_conv, g.gdn_conv, d_qkv_m, d_rep_raw_qkv, d_rep_qkv); });
+        kt("v.gdn.z(3)", 30, [&]() { run_exl3_m<M>(g.gdn_z, d_h_m, d_z_m, 2048, 4096, 8, nullptr, nullptr, stream, d_xrot_m2, d_splitk_m2); });
+        kt("v.gdn.ab", 30, [&]() { q4_gdn_ab_gates_fused_m_kernel<M><<<dim3(32, M), 128, 0, stream>>>(g.gdn_a, g.gdn_b, d_h_m, g.gdn_A_log, g.gdn_dt_bias, d_glog_m, d_beta_m, d_rep_gl, d_rep_bt); });
+        kt("v.gdn.step", 30, [&]() { q4_gdn_step_m_strided_kernel<M><<<dim3(16, 32), 128, 0, stream>>>(base.d_gdn_S, d_qkv_m, d_glog_m, d_beta_m, d_attn_y_m); });
+        kt("v.gdn.norm", 30, [&]() { q4_gdn_gated_rmsnorm_rot_in_m_kernel<M><<<dim3(32, M), 32, 0, stream>>>(d_attn_y_m, d_z_m, g.gdn_norm, g.gdn_o.suh, d_xrot_m, 1e-6f); });
+        kt("v.gdn.o(2)", 30, [&]() { run_exl3_m<M>(g.gdn_o, nullptr, nullptr, 4096, 2048, 16, d_X_m, d_post_m, stream, d_xrot_m, d_splitk_m, true); });
+        kt("v.moe.router", 40, [&]() { q4w_router_kernel<<<dim3(16, 1), 256, 0, stream>>>(g.mlp_gate, d_h_m, d_rtr_m, M, nullptr); });
+        kt("v.moe.top8", 40, [&]() { q4_router_topk_dedup_m_kernel<M><<<1, M * 32, 0, stream>>>(d_rtr_m, d_topk_ids_m, d_topk_w_m, d_u_eid, d_u_cnt, d_u_flat, d_n_unique); });
+        kt("v.moe.rotin", 40, [&]() { q4_moe16_gu_rot_in_m_kernel<M><<<dim3(16, 16 * M), 32, 0, stream>>>(d_h_m, g.d_eg_suh, g.d_eu_suh, d_topk_ids_m, d_moe_xrot_m); });
+        kt("v.moe.gu", 40, [&]() { q4_moe16_gu_dedup_mma_m_kernel<3, false, M><<<dim3(4, 1, 16 * M), 256, 0, stream>>>(d_moe_xrot_m, g.d_eg_tr, g.d_eg_svh, g.d_eu_tr, g.d_eu_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_g_m, d_moe_u_m, g.d_ek); });
+        kt("v.moe.swiglu", 40, [&]() { q4_moe8_swiglu_rot_in_m_kernel<M><<<dim3(4, 8 * M), 32, 0, stream>>>(d_moe_g_m, d_moe_u_m, g.d_ed_suh, d_topk_ids_m, d_moe_xrot_m); });
+        kt("v.moe.down", 40, [&]() { q4_moe8_down_dedup_mma_m_kernel<3, false, M><<<dim3(16, 1, 8 * M), 256, 0, stream>>>(d_moe_xrot_m, g.d_ed_tr, g.d_ed_svh, d_u_eid, d_u_cnt, d_u_flat, d_n_unique, d_moe_y_m, g.d_ek); });
+        kt("v.sh.rotin", 40, [&]() { q4_pair_rot_in_m_opt_gate_kernel<M><<<dim3(16, 2 * M + 1), 32, 0, stream>>>(d_h_m, g.sh_g.suh, g.sh_u.suh, d_xrot_m2, d_xrot_m2 + (size_t)M * 2048, 2048, g.sh_gate, d_sh_gate_m); });
+        kt("v.sh.gu", 40, [&]() { exl3_pair_splitk_mma_m_kernel<8, 2, M><<<dim3(4, 16, 2), 256, 0, stream>>>(d_xrot_m2, g.sh_g.trellis, d_xrot_m2 + (size_t)M * 2048, g.sh_u.trellis, d_splitk_m2, d_splitk_m2 + 16 * M * 512, 2048, 512, 16); });
+        kt("v.sh.down", 40, [&]() { exl3_gemv_mma_m_f16svh_kernel<8, 2, false, M, false><<<dim3(16, 8), 256, 0, stream>>>(d_xrot_m2, g.sh_d.trellis, nullptr, d_splitk_m2, 512, 2048, 8); });
+        kt("v.qsa.q(3)", 10, [&]() { run_exl3_m<M>(q.qsa_q, d_h_m, d_qkv_m, 2048, 8192, 4); });
+        kt("v.qsa.o(2)", 10, [&]() { run_exl3_m<M>(q.qsa_o, nullptr, nullptr, 4096, 2048, 16, d_X_m, d_post_m, stream, d_xrot_m, d_splitk_m, true); });
+        kt("v.lm_head(2)", 1, [&]() { run_exl3_m<M>(lm_head, d_h_m, d_logits_m, 2048, 248320, 1); });
+        kt("v.argmax(2)", 1, [&]() { q4_argmax_m_block_kernel<<<dim3(256, M), 256, 0, stream>>>(d_logits_m, d_am_val_m, d_am_idx_m, 248320); q4_argmax_m_final_kernel<<<M, 1, 0, stream>>>(d_am_val_m, d_am_idx_m, d_best_ids_m, 256); });
+        kt("d.top32(2)", 1, [&]() { q4_top32_tiles<<<dim3(kSampleTiles, 8), 256, 0, stream>>>(d_logits_m, d_tile_val, d_tile_id); q4_top32_merge<<<8, 256, 0, stream>>>(d_tile_val, d_tile_id, d_top_val_m, d_top_idx_m); });
+        if (use_df) {
+            kt("d.select", 1, [&]() { df_select_kernel<<<1, 512, 0, stream>>>(d_top_idx_m, d_top_val_m, df.hproj, df.d_pred, df.d_succ, d_round_toks, df.prob); });
+            kt("d.gate+up", 5, [&]() { df.mul(stream, df.L[0].gu, df.x2, df.gu); });
+            kt("d.down", 5, [&]() { df.mul(stream, df.L[0].down, df.ff, df.x); });
+            kt("d.attn", 5, [&]() { df_attn_kernel<<<kDfHeads * kDfAttnSplit, 256, 0, stream>>>(df.qkv, df.L[0].kc, df.L[0].vc, df.po, df.pml, d_pos, df.d_min); });
+            kt("d.conv", 20, [&]() { df_conv_kernel<<<dim3(8, 8), 256, 0, stream>>>(df.x, df.coef, df.L[0].abase, df.x2, 0); });
+            kt("d.fc(ctx)", 1, [&]() { df.mul(stream, df.fc, d_taps_m, df.ctx); });
+        }
+        std::printf("KPROF widths gdn qkv %d z %d o %d | sh %d %d | qsa q %d o %d | lm %d | router-unique per layer below\n", g.gdn_qkv.w16, g.gdn_z.w16, g.gdn_o.w16, g.sh_g.w16, g.sh_d.w16, q.qsa_q.w16, q.qsa_o.w16, lm_head.w16);
+        kt("v.sh.reduce", 40, [&]() { q4_sh_reduce_swiglu_rot_in_m_kernel<M><<<dim3(4, M), 32, 0, stream>>>(d_splitk_m2, g.sh_g.svh, d_splitk_m2 + 16 * M * 512, g.sh_u.svh, g.sh_d.suh, d_xrot_m2, 16); });
+        kt("v.moe.apply", 40, [&]() { q4_sh_d_moe_reduce_gr_apply_m_kernel<M><<<dim3(16, M), 32, 0, stream>>>(d_splitk_m2, g.sh_d.svh, d_sh_gate_m, d_moe_y_m, d_topk_w_m, d_post_m, d_X_m, 8); });
+        if (!wd.ready) return;
+        int full = W; cudaMemcpy(wd.rows, &full, 4, cudaMemcpyHostToDevice);
+        std::vector<int32_t> ids(W); for (int k = 0; k < W; ++k) ids[k] = 1000 + (k * 7919) % 90000;
+        reset(); prefill_wide_async(ids.data(), W); cudaStreamSynchronize(stream);
+        kt("w.hc.norm/4", 320, [&]() { q4w_hc_norm_kernel<<<dim3(4, kWideHc), 256, 0, stream>>>(wd.X, g.mlp_hc.hc_norm, wd.Xn, wd.Xn_q, wd.Xn_sc, 0, wd.rows); });
+        kt("w.hc.down/4", 320, [&]() { q4w_hc_down_kernel<<<8 * (kWideHc / 32), 256, 0, stream>>>(g.mlp_hc.down_q, g.mlp_hc.down_sc, g.mlp_hc.inject, wd.Xn, wd.Xn_q, wd.Xn_sc, reinterpret_cast<int8_t*>(wd.gr + kWideHc * 8), wd.gr, wd.post, 0, wd.rows); });
+        kt("w.hc.down+inj/4", 320, [&]() { q4w_hc_down_kernel<<<9 * (kWideHc / 32), 256, 0, stream>>>(g.mlp_hc.down_q, g.mlp_hc.down_sc, g.mlp_hc.inject, wd.Xn, wd.Xn_q, wd.Xn_sc, reinterpret_cast<int8_t*>(wd.gr + kWideHc * 8), wd.gr, wd.post, 0, wd.rows); });
+        { int nu = 0, cn[8] = {}; std::vector<int> cv(kWideChunks); cudaMemcpy(&nu, wd.nu, 4, cudaMemcpyDeviceToHost); cudaMemcpy(cv.data(), wd.cnt, kWideChunks * 4, cudaMemcpyDeviceToHost);
+          for (int i = 0; i < nu; ++i) ++cn[(cv[i] - 1) / 8 % 8]; std::printf("KPROF expert chunks %d, by tokens/8:", nu); for (int v : cn) std::printf(" %d", v); std::printf("\n"); }
+        kt("w.hc(all)", 80, [&]() { run_gr_wide(g.mlp_hc); });
+        kt("w.moe.router", 40, [&]() { q4w_router64_kernel<<<dim3(4, W / 8), 256, 0, stream>>>(g.mlp_gate, wd.h, wd.rtr, wd.rows); });
+        kt("w.moe.top8", 40, [&]() { q4w_router_topk_kernel<<<W / 8, 256, 0, stream>>>(wd.rtr, wd.ids, wd.w, wd.rows); });
+        kt("w.moe.dedup", 40, [&]() { q4w_dedup_kernel<<<1, 1024, 0, stream>>>(wd.ids, wd.eid, wd.cnt, wd.flat, wd.nu, wd.rows); });
+        kt("w.moe.gu(2)", 40, [&]() { wide_moe_gu(g); });
+        {
+            int8_t* q = reinterpret_cast<int8_t*>(wd.mx);
+            auto gu = [&]() { q4w_expert_q8_kernel<false><<<dim3(4, 1, 2 * kWideChunks), 256, 0, stream>>>(
+                q, wd_msc(), g.d_eg_tr, g.d_eg_svh, g.d_eu_tr, g.d_eu_svh, wd.eid, wd.cnt, wd.flat, wd.nu, wd.mg, wd.mu, g.d_ek, g.exp_w16 / 8); };
+            auto dn = [&]() { q4w_expert_q8_kernel<true><<<dim3(16, 1, kWideChunks), 256, 0, stream>>>(
+                q, wd_msc(), g.d_ed_tr, g.d_ed_svh, nullptr, nullptr, wd.eid, wd.cnt, wd.flat, wd.nu, wd.my, nullptr, g.d_ek, g.exp_w16 / 8); };
+            kt("  rotin alone", 40, [&]() { q4w_moe16_rot_in_q8_kernel<<<16 * W, 512, 0, stream>>>(wd.h, g.d_eg_suh, g.d_eu_suh, wd.ids, q, wd_msc(), wd.rows); });
+            kt("  gu alone", 40, gu); kt("  down alone", 40, dn);
+            std::vector<int> cv(kWideChunks), ev(kWideChunks), one(kWideChunks, 1), same(kWideChunks);
+            cudaMemcpy(cv.data(), wd.cnt, kWideChunks * 4, cudaMemcpyDeviceToHost); cudaMemcpy(ev.data(), wd.eid, kWideChunks * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < kWideChunks; ++i) same[i] = ev[i % 8];
+            cudaMemcpy(wd.cnt, one.data(), kWideChunks * 4, cudaMemcpyHostToDevice); kt("  gu, 1 token each", 40, gu);
+            cudaMemcpy(wd.eid, same.data(), kWideChunks * 4, cudaMemcpyHostToDevice); kt("  gu, 1 tok, cached", 40, gu);
+            cudaMemcpy(wd.cnt, cv.data(), kWideChunks * 4, cudaMemcpyHostToDevice); kt("  gu, cached", 40, gu);
+            cudaMemcpy(wd.eid, ev.data(), kWideChunks * 4, cudaMemcpyHostToDevice);
+            int hist[16] = {}; std::vector<uint8_t> ek(768); if (g.d_ek) { cudaMemcpy(ek.data(), g.d_ek, 768, cudaMemcpyDeviceToHost); for (int i = 0; i < 512; ++i) ++hist[ek[i] & 15]; }
+            std::printf("KPROF   gate+up experts by 2*bits:"); for (int i = 4; i < 13; ++i) std::printf(" %d:%d", i, hist[i]); std::printf("\n");
+        }
+        kt("w.moe.down(2)", 40, [&]() { wide_moe_down(g); });
+        kt("w.rot_in_q8", 0, [&]() { q4w_rot_in_q8_kernel<<<dim3(4, W), 128, 0, stream>>>(wd.h, g.gdn_qkv.suh, reinterpret_cast<int8_t*>(wd.xr), reinterpret_cast<float*>(wd.xr) + W * 1024, 2048, wd.rows); });
+        kt("w.moe.apply", 40, [&]() { q4w_moe_apply_kernel<<<dim3(4, W), 128, 0, stream>>>(wd.sk2, g.sh_d.svh, wd.shg, reinterpret_cast<const half*>(wd.my), wd.w, wd.post, wd.X, wd.rows); });
+        kt("w.gdn.qkv(2)", 30, [&]() { run_q8_wide(g.gdn_qkv, wd.h, nullptr, wd.xr2, wd.qkv, 2048, 8192, stream); });
+        kt("w.gdn.conv", 30, [&]() { q4_gdn_conv1d_silu_m_kernel<W><<<32, 256, 0, stream>>>(base.d_gdn_conv, g.gdn_conv, wd.qkv, nullptr, nullptr, wd.rows); });
+        kt("w.gdn.z(2)", 30, [&]() { run_q8_wide(g.gdn_z, wd.h, nullptr, wd.xr2, wd.z, 2048, 4096, stream); });
+        kt("w.gdn.ab", 30, [&]() { q4w_gdn_ab_kernel<<<W / 8, 256, 0, stream>>>(g.gdn_a, g.gdn_b, wd.h, g.gdn_A_log, g.gdn_dt_bias, wd.glog, wd.beta, wd.rows); });
+        kt("w.gdn.step", 30, [&]() { wide_gdn_step(g); });
+        kt("w.gdn.o(3)", 30, [&]() { q4_gdn_gated_rmsnorm_rot_in_m_kernel<W><<<dim3(32, W), 32, 0, stream>>>(wd.y, wd.z, g.gdn_norm, g.gdn_o.suh, wd.xr, 1e-6f); run_q8_wide(g.gdn_o, nullptr, wd.xr, wd.xr2, wd.h, 4096, 2048, stream); });
+        (void)q; reset();
+    }
+
+    // ---------------------------------------------------------------- DFlash2
+    std::vector<int32_t> df_ring; // tokens whose drafter K/V were written, indexed by position (-1: never)
+
+    void copy_convs(float* conv, float* ple, const float* conv0, const float* ple0, cudaStream_t st) {
+        cudaMemcpyAsync(conv, conv0, (size_t)30 * 8192 * 4 * 4, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(ple,  ple0,  (size_t)8192 * 10 * 4,     cudaMemcpyDeviceToDevice, st);
+    }
+    void replay_convs(float* conv, float* ple, cudaStream_t st) { // d_nacc = {tokens, row stride of the raw log, log half}
+        q4_gdn_conv_replay_all30_kernel<<<dim3(8192 / 256, 30), 256, 0, st>>>(conv, d_rep_raw_qkv, 0, 0, d_nacc);
+        q4_ple_conv_replay_kernel<<<8192 / 256, 256, 0, st>>>(ple, d_ple_nc_m, 0, d_nacc);
+    }
+    // Pays what the last round owes when no round follows it: call before reading or replacing the model state.
+    void df_settle() {
+        if (!df_pending) return;
+        cudaGraphLaunch(ex_df_settle, stream);
+        df_pending = false;
+    }
+
+    template <int M> void capture_df_width(int calls) {
+        auto cap = [&](cudaGraphExec_t& ex, auto rec) {
+            cudaGraph_t g;
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            rec();
+            cudaStreamEndCapture(stream, &g);
+            cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+            cudaGraphDestroy(g);
+        };
+        // Small convolution states: the backup holds them before the previous round; advancing it by the accepted
+        // tokens gives both the live state and the next backup. The large S state is advanced inside each layer's step.
+        cap(dfw[M].round, [&]() {
+            cudaEventRecord(ev_bak_fork, stream);
+            cudaStreamWaitEvent(stream_bak, ev_bak_fork, 0);
+            replay_convs(d_gdn_conv_bak, d_ple_conv_bak, stream_bak);
+            copy_convs(base.d_gdn_conv, base.d_ple_conv, d_gdn_conv_bak, d_ple_conv_bak, stream_bak);
+            df.record_context(stream, d_taps_m, d_ctx_pos, d_nacc, V_MAX);
+            record_df_draft();
+            q4_gather_emb_m_kernel<M><<<dim3(8, M), 256, 0, stream>>>(d_embd_mapped, d_round_toks, d_emb_m);
+            q4_ple_gpu_lookup_m_kernel<M><<<dim3(16, M), 128, 0, stream>>>(
+                static_cast<const uint8_t*>(base.ple_table.d_ram_mapped), d_ple_meta, d_ple_hist, d_round_toks, d_ple_m);
+            lazy_state = true; record_40_layers_m<M>(true, true, true); lazy_state = false;
+        });
+        // One timed pass per width gives the width chooser its cost table.
+        cudaMemsetAsync(d_round_toks, 0, 4, stream);
+        const int typical[3] = {2, M, 0}, zero = 0;
+        cudaMemcpyAsync(d_nacc, typical, 12, cudaMemcpyHostToDevice, stream); cudaMemcpyAsync(d_ctx_pos, &zero, 4, cudaMemcpyHostToDevice, stream);
+        cudaGraphLaunch(dfw[M].round, stream); cudaStreamSynchronize(stream);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < calls; ++k) { cudaGraphLaunch(dfw[M].round, stream); cudaStreamSynchronize(stream); }
+        dfw[M].ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count() / calls;
+    }
+
+    void record_df_draft() {
+        df.record_block(stream, d_embd_mapped, d_round_toks, d_pos);
+        // The first 98,304 ids cover over 99% of generated text and 40% of the head's bytes.
+        // Verification always reads the full head.
+        constexpr int kVoc = 98304, kTiles = kVoc / 1024;
+        q4_exl3_rot_in_m_f16suh_kernel<<<dim3(2048 / 128, kDfB), 32, 0, stream>>>(df.x, lm_head.suh, d_xrot_m, 2048);
+        #define DF_HEAD(W16, K) case W16: exl3_gemv_mma_m_f16svh_kernel<K, 2, true, kDfB, false><<<dim3(kVoc / 128, 1), 256, 0, stream>>>( \
+            d_xrot_m, lm_head.trellis, lm_head.svh, d_logits_m, 2048, 248320, 1); break;
+        switch (lm_head.w16) {
+            DF_HEAD(64, 4) DF_HEAD(80, 5) DF_HEAD(96, 6) DF_HEAD(112, 7) DF_HEAD(128, 8)
+            default: std::fprintf(stderr, "[dflash2] unsupported lm_head width %d\n", lm_head.w16);
+        }
+        #undef DF_HEAD
+        q4_top32_tiles<<<dim3(kTiles, kDfB), 256, 0, stream>>>(d_logits_m, d_tile_val, d_tile_id);
+        df_top16_kernel<<<kDfB, 256, 0, stream>>>(d_tile_val, d_tile_id, d_top_val_m, d_top_idx_m, kTiles);
+        df.record_select(stream, d_top_idx_m, d_top_val_m, d_round_toks);
+    }
+
+    void capture_df() {
+        cudaGraph_t g;
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        df.record_context(stream, wd.taps, d_ctx_pos, wd.rows, kWideM);
+        cudaStreamEndCapture(stream, &g);
+        cudaGraphInstantiate(&ex_df_ctx, g, nullptr, nullptr, 0);
+        cudaGraphDestroy(g);
+        // Last eight prompt tokens: logits for sampling, no rollback copies.
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        q4_gather_emb_m_kernel<V_MAX><<<dim3(8, V_MAX), 256, 0, stream>>>(d_embd_mapped, d_round_toks, d_emb_m);
+        q4_ple_gpu_lookup_m_kernel<V_MAX><<<dim3(16, V_MAX), 128, 0, stream>>>(
+            static_cast<const uint8_t*>(base.ple_table.d_ram_mapped), d_ple_meta, d_ple_hist, d_round_toks, d_ple_m);
+        record_40_layers_m<V_MAX>(true, false);
+        df.record_context(stream, d_taps_m, d_pos, nullptr, V_MAX);
+        q4w_copy_row_kernel<<<32, 256, 0, stream>>>(d_X_m, base.d_X, d_nacc);
+        cudaStreamEndCapture(stream, &g);
+        cudaGraphInstantiate(&ex_df_tail, g, nullptr, nullptr, 0);
+        cudaGraphDestroy(g);
+        {
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal); record_df_draft(); cudaStreamEndCapture(stream, &g);
+            cudaGraphExec_t ex; cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0); cudaGraphDestroy(g);
+            cudaGraphLaunch(ex, stream); cudaStreamSynchronize(stream);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < 10; ++k) cudaGraphLaunch(ex, stream);
+            cudaStreamSynchronize(stream);
+            std::fprintf(stderr, "[dflash2] draft alone %.2f ms\n", std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10);
+            cudaGraphExecDestroy(ex);
+        }
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        copy_convs(base.d_gdn_conv, base.d_ple_conv, d_gdn_conv_bak, d_ple_conv_bak, stream);
+        replay_convs(base.d_gdn_conv, base.d_ple_conv, stream);
+        q4_gdn_replay_all30_kernel<<<dim3(16, 32, 30), 128, 0, stream>>>(base.d_gdn_S, d_rep_qkv, d_rep_gl, d_rep_bt, V_MAX, 0, d_nacc);
+        q4w_copy_row_kernel<<<32, 256, 0, stream>>>(d_X_m, base.d_X, d_nacc);
+        df.record_context(stream, d_taps_m, d_ctx_pos, d_nacc, V_MAX);
+        cudaStreamEndCapture(stream, &g);
+        cudaGraphInstantiate(&ex_df_settle, g, nullptr, nullptr, 0); cudaGraphDestroy(g);
+        capture_df_width<2>(9); capture_df_width<3>(9); capture_df_width<4>(9); capture_df_width<6>(9); capture_df_width<8>(9);
+        std::fprintf(stderr, "[dflash2] round ms: 2=%.2f 3=%.2f 4=%.2f 6=%.2f 8=%.2f\n", dfw[2].ms, dfw[3].ms, dfw[4].ms, dfw[6].ms, dfw[8].ms);
+        reset();
+    }
+
+    void advance_host(const int32_t* toks, int n) {
+        int64_t t2 = base.hist_t2, t1 = base.hist_t1;
+        const int64_t eos = base.ple_table.eos_token_id;
+        for (int m = 0; m < n; ++m) { if (toks[m] == eos) t2 = t1 = eos; else { t2 = t1; t1 = toks[m]; } }
+        base.hist_t2 = t2; base.hist_t1 = t1;
+        base.pos += n;
+        if (base.pos > peak_pos_since_reset) peak_pos_since_reset = base.pos;
+    }
+
+    void df_note(const int32_t* toks, int first, int n) { // remember what the drafter ring holds
+        if ((int)df_ring.size() < first) df_ring.resize(first, -1);
+        df_ring.resize(first);
+        df_ring.insert(df_ring.end(), toks, toks + n);
+    }
+
+    // Drafter context that survives a prefix restore: the longest run of ring tokens equal to the prompt.
+    void df_resume(const std::vector<int32_t>& prompt, int pos) {
+        const int held = (int)df_ring.size();
+        int lo = pos;
+        while (lo > 0 && pos - lo < kDfWindow && lo - 1 < held && lo - 1 > held - kDfRing + V_MAX && df_ring[lo - 1] == prompt[lo - 1]) --lo;
+        if (held > pos) df_ring.resize(pos);
+        df.set_min_pos(lo, stream);
+    }
+
+    // Runs prompt[pi..] and returns the first generated token; final logits land in row 7 of d_logits_m.
+    int32_t df_prefill(const std::vector<int32_t>& prompt, size_t pi, size_t img_first, size_t img_end, size_t& img_cursor,
+                       std::vector<int32_t>& snap_toks) {
+        const size_t n = prompt.size(), cut = n - V_MAX;
+        df_resume(prompt, (int)pi);
+        auto push_hist = [&]() {
+            int64_t hp[2] = {base.hist_t2, base.hist_t1};
+            cudaMemcpyAsync(d_ple_hist, hp, sizeof(hp), cudaMemcpyHostToDevice, stream);
+        };
+        auto ctx64 = [&](int rows) { // the 64-token graphs leave their taps in d_taps_m
+            const int first = base.pos - rows;
+            cudaMemcpyAsync(d_ctx_pos, &first, 4, cudaMemcpyHostToDevice, stream);
+            df.record_context(stream, d_taps_m, d_ctx_pos, nullptr, M_PRE);
+        };
+        int queued = 0;
+        push_hist();
+        while (pi < cut) {
+            const bool img = img_end > pi && img_first < img_end;
+            if (img) {
+                const int rows = (int)std::min<size_t>(M_PRE, cut - pi);
+                if (rows == M_PRE) prefill_m8(&prompt[pi], img_cursor);
+                else               prefill_m8(&prompt[pi], img_cursor, rows);
+                ctx64(rows);
+                cudaStreamSynchronize(stream);
+                df_note(&prompt[pi], (int)pi, rows);
+                pi += rows;
+                push_hist();
+                continue;
+            }
+            const int rows = (int)std::min<size_t>(kWideM, cut - pi), first = base.pos;
+            prefill_wide_async(&prompt[pi], rows);
+            if (pi + rows + kDfWindow > n) {
+                cudaMemcpyAsync(d_ctx_pos, &first, 4, cudaMemcpyHostToDevice, stream);
+                cudaGraphLaunch(ex_df_ctx, stream);
+                df_note(&prompt[pi], (int)pi, rows);
+            } else df_ring.resize(pi + rows, -1);
+            pi += rows;
+            if (++queued % 4 == 0) cudaStreamSynchronize(stream);
+            if (pi >= cut) { const int last = rows; cudaMemcpyAsync(d_nacc, &last, 4, cudaMemcpyHostToDevice, stream);
+                             q4w_copy_row_kernel<<<32, 256, 0, stream>>>(wd.X, base.d_X, d_nacc); }
+        }
+        if (cut >= 64 && base.pos == (int)cut) {
+            snap_toks.assign(prompt.begin(), prompt.begin() + cut);
+            save_snapshot(snap_prefill, snap_toks);
+        }
+        const int eight = V_MAX;
+        push_hist();
+        cudaMemcpyAsync(d_pos, &base.pos, 4, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_nacc, &eight, 4, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_round_toks, &prompt[cut], V_MAX * 4, cudaMemcpyHostToDevice, stream);
+        cudaGraphLaunch(ex_df_tail, stream);
+        cudaMemcpyAsync(h_best_m_pin, d_best_ids_m, V_MAX * 4, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        df_note(&prompt[cut], (int)cut, V_MAX);
+        advance_host(&prompt[cut], V_MAX);
+        cudaMemcpyAsync(d_pos, &base.pos, 4, cudaMemcpyHostToDevice, stream);
+        return h_best_m_pin[V_MAX - 1];
+    }
+
+    int df_pick_width() const {
+        if (df_force) return df_force;
+        int best = 8; float top = 0;
+        for (int M : {2, 3, 4, 6, 8}) {
+            float e = 0; for (int i = 0; i < M; ++i) e += df_surv[i];
+            if (e / dfw[M].ms > top) { top = e / dfw[M].ms; best = M; }
+        }
+        return best;
+    }
+
+    int spec_round_df(int32_t tok0, float temp, float top_p, int top_k, float rep_pen, float pres_pen,
+                      int generated, int remaining, int32_t out[V_MAX], int32_t& next_tok) {
+        const int M = df_pick_width();
+        const bool penalize = pres_pen != 0 || rep_pen != 1;
+        const bool sample = (temp > 1e-4f && top_k != 1) || penalize;
+        const int k = temp > 1e-4f ? top_k : 1;
+        int64_t hp[2] = {base.hist_t2, base.hist_t1};
+        cudaMemcpyAsync(d_round_toks, &tok0, 4, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_ple_hist, hp, sizeof(hp), cudaMemcpyHostToDevice, stream);
+        if (!df_pending) { // first round after a prompt: nothing to replay
+            const int none[3] = {0, M, df_half};
+            copy_convs(d_gdn_conv_bak, d_ple_conv_bak, base.d_gdn_conv, base.d_ple_conv, stream);
+            cudaMemcpyAsync(d_nacc, none, 12, cudaMemcpyHostToDevice, stream);
+        }
+        cudaGraphLaunch(dfw[M].round, stream);
+        cudaMemcpyAsync(h_round_toks_pin, d_round_toks, V_MAX * 4, cudaMemcpyDeviceToHost, stream);
+        if (penalize)
+            q4_penalize<<<dim3((kVocab + 255) / 256, M), 256, 0, stream>>>(d_logits_m, d_last, d_round_toks, generated, rep_pen, pres_pen);
+        const int needed = std::min(M, remaining - 1);
+        if (sample) queue_candidates(d_logits_m, needed, k);
+        else cudaMemcpyAsync(h_best_m_pin, d_best_ids_m, M * 4, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        out[0] = tok0;
+        int n = 1;
+        // The draft is a point mass, so accepting a target draw iff it equals the draft is exact.
+        for (int m = 0; m < needed; ++m) {
+            next_tok = sample ? sample_row(m, temp, top_p, k) : h_best_m_pin[m];
+            if (m + 1 == M || next_tok != h_round_toks_pin[m + 1]) break;
+            out[n++] = next_tok;
+            if (next_tok == 248044 || next_tok == 248046) break;
+        }
+        if (penalize) q4_commit_history<<<1, 1, 0, stream>>>(d_last, d_round_toks, generated, n);
+        df_half ^= 1;
+        const int owed[3] = {n, M, df_half};
+        cudaMemcpyAsync(d_nacc, owed, 12, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_ctx_pos, &base.pos, 4, cudaMemcpyHostToDevice, stream);
+        df_pending = true;
+        df_note(out, base.pos, n);
+        advance_host(out, n);
+        cudaMemcpyAsync(d_pos, &base.pos, 4, cudaMemcpyHostToDevice, stream);
+        // Positions past this width were not observed: carry the measured decay forward.
+        if (needed == M) {
+            for (int i = 1; i < M; ++i) df_surv[i] += 0.06f * ((n > i ? 1.f : 0.f) - df_surv[i]);
+            const float decay = std::min(0.97f, std::pow(std::max(df_surv[M - 1], 1e-3f), 1.f / (M - 1)));
+            for (int i = M; i < V_MAX; ++i) df_surv[i] += 0.06f * (df_surv[i - 1] * decay - df_surv[i]);
+        }
+        return n;
+    }
+
     bool init(const std::string& dir, int max_ctx = 131072) {
         if (const char* ep = std::getenv("EMBER_EXPERT_STATS"); ep && *ep) {
             estats_path = ep;
@@ -1165,10 +1837,13 @@ struct GraphedQwen4Runner {
         }
         model_dir_str = dir;
         // Pass max_ctx=0 to base so old FP16 d_qsa_k/v is NOT allocated; kv128 owns 128K Q4_0 KV + indexer!
-        if (!base.init(dir, 0, true /*quantize_hc8*/, true /*load_mtp*/)) return false;
+        const char* df_dir = std::getenv("EMBER_DFLASH2");
+        if (df_dir && (!*df_dir || std::strcmp(df_dir, "0") == 0)) df_dir = nullptr;
+        if (const char* w = std::getenv("EMBER_DF_WIDTH")) df_force = std::atoi(w);
+        if (!base.init(dir, 0, true /*quantize_hc8*/, !df_dir /*load_mtp*/)) return false;
         base.max_seq = max_ctx;
         cudaStreamCreate(&stream);
-        cudaStreamCreate(&stream2);
+        if (one_stream) stream2 = stream; else cudaStreamCreate(&stream2); cudaStreamCreate(&stream3); cudaEventCreateWithFlags(&ev_touch, cudaEventDisableTiming);
         cudaStreamCreate(&stream_bak);
         cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming);
         cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming);
@@ -1189,13 +1864,13 @@ struct GraphedQwen4Runner {
         cudaMalloc(&d_best_id,   sizeof(int32_t));
         cudaMalloc(&d_splitk_buf, 8 * 4096 * sizeof(float));
         cudaHostAlloc(&h_ple_pinned, 2048 * sizeof(float), cudaHostAllocDefault);
-        cudaMalloc(&d_tile_val, M_VER * kSampleTiles * 32 * sizeof(float));
-        cudaMalloc(&d_tile_id, M_VER * kSampleTiles * 32 * sizeof(int));
+        cudaMalloc(&d_tile_val, V_MAX * kSampleTiles * 32 * sizeof(float));
+        cudaMalloc(&d_tile_id, V_MAX * kSampleTiles * 32 * sizeof(int));
         cudaMalloc(&d_last, kVocab * sizeof(int));
-        cudaMalloc(&d_top_val_m, M_VER * 32 * sizeof(float));
-        cudaMalloc(&d_top_idx_m, M_VER * 32 * sizeof(int));
-        cudaHostAlloc(&h_top_val_pin, M_VER * 32 * sizeof(float), cudaHostAllocDefault);
-        cudaHostAlloc(&h_top_idx_pin, M_VER * 32 * sizeof(int), cudaHostAllocDefault);
+        cudaMalloc(&d_top_val_m, V_MAX * 32 * sizeof(float));
+        cudaMalloc(&d_top_idx_m, V_MAX * 32 * sizeof(int));
+        cudaHostAlloc(&h_top_val_pin, V_MAX * 32 * sizeof(float), cudaHostAllocDefault);
+        cudaHostAlloc(&h_top_idx_pin, V_MAX * 32 * sizeof(int), cudaHostAllocDefault);
 
         int gi = 0, qi = 0;
         for (int i = 0; i < 40; ++i) {
@@ -1364,18 +2039,26 @@ struct GraphedQwen4Runner {
             cudaMalloc(&d_mtp_pos,   sizeof(int32_t));
             cudaMemset(d_mtp_pos, 0, sizeof(int32_t));
 
+        }
+        if (df_dir) use_df = df.load(std::string(df_dir) + "/model.safetensors", kWideM);
+        if (df_dir && !use_df) return false;
+        has_batch = has_mtp || use_df;
+        auto vram_note = [&](const char* what) { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); std::fprintf(stderr, "[vram] %-14s free %.0f MiB\n", what, f / 1048576.0); };
+        vram_note("weights");
+        if (has_batch) {
             // Allocate M_VER = 3 verify + M_PRE = 64 prefill scratch + exact GDN/PLE rollback buffers
             auto am = [](auto** p, size_t bytes) { cudaMalloc(p, bytes); cudaMemset(*p, 0, bytes); };
             am(&d_mtp_min_pos,  sizeof(int32_t));
-            am(&d_gdn_S_bak,    (size_t)30 * 32 * 128 * 128 * 4);
+            if (use_df) { am(&d_taps_m, (size_t)M_PRE * kDfTapDim * 4); am(&d_nacc, 12); am(&d_ctx_pos, 4); }
+            if (!use_df) am(&d_gdn_S_bak, (size_t)30 * 32 * 128 * 128 * 4); // drafter rounds never write S early
             am(&d_gdn_conv_bak, (size_t)30 * 8192 * 4 * 4);
             am(&d_ple_conv_bak, (size_t)8192 * 10 * 4);
-            am(&d_rep_raw_qkv,  (size_t)30 * M_VER * 8192 * sizeof(float));
-            am(&d_rep_qkv,      (size_t)30 * M_VER * 8192 * sizeof(float));
+            am(&d_rep_raw_qkv,  (size_t)30 * V_MAX * 8192 * sizeof(float));
+            am(&d_rep_qkv,      (size_t)(use_df ? 2 : 1) * 30 * V_MAX * 8192 * sizeof(float));
             am(&d_tail_rows, sizeof(int));
             cudaMemcpy(d_tail_rows, &M_PRE, sizeof(int), cudaMemcpyHostToDevice);
-            am(&d_rep_gl,       (size_t)30 * M_VER * 32 * 4);
-            am(&d_rep_bt,       (size_t)30 * M_VER * 32 * 4);
+            am(&d_rep_gl,       (size_t)2 * 30 * V_MAX * 32 * 4);
+            am(&d_rep_bt,       (size_t)2 * 30 * V_MAX * 32 * 4);
             am(&d_ple_nc_m,     (size_t)M_PRE * 8192 * 4);
             am(&d_emb_m,        (size_t)M_PRE * 2048 * 2);
             am(&d_ple_m,        (size_t)M_PRE * 2048 * 4);
@@ -1404,10 +2087,10 @@ struct GraphedQwen4Runner {
             am(&d_splitk_m,     (size_t)8 * M_PRE * 1024 * 4);
             am(&d_splitk_m2,    (size_t)8 * M_PRE * 1024 * 4);
             am(&d_pre_toks,     (size_t)M_PRE * sizeof(int32_t));
-            am(&d_logits_m,     (size_t)M_VER * 248320 * 4);
-            am(&d_am_val_m,     (size_t)M_VER * 256 * 4);
-            am(&d_am_idx_m,     (size_t)M_VER * 256 * 4);
-            am(&d_best_ids_m,   (size_t)M_VER * 4);
+            am(&d_logits_m,     (size_t)V_MAX * 248320 * 4);
+            am(&d_am_val_m,     (size_t)V_MAX * 256 * 4);
+            am(&d_am_idx_m,     (size_t)V_MAX * 256 * 4);
+            am(&d_best_ids_m,   (size_t)V_MAX * 4);
             am(&d_Xn_q_m,       (size_t)M_PRE * 8192);
             am(&d_Xn_sc_m,      (size_t)M_PRE * 256 * 4);
             am(&d_u_eid,        (size_t)kMaxMoeChunks * 4);
@@ -1416,11 +2099,11 @@ struct GraphedQwen4Runner {
             am(&d_n_unique,     4);
             am(&d_ple_meta,     sizeof(PleGpuMeta));
             am(&d_ple_hist,     2 * sizeof(int64_t));
-            am(&d_round_toks,   M_VER * sizeof(int32_t));
+            am(&d_round_toks,   V_MAX * sizeof(int32_t));
             cudaHostAlloc(&h_emb_m_pin,      (size_t)M_PRE * 2048 * 2, cudaHostAllocDefault);
             cudaHostAlloc(&h_ple_m_pin,      (size_t)M_PRE * 2048 * 4, cudaHostAllocDefault);
-            cudaHostAlloc(&h_best_m_pin,     (size_t)M_VER * 4,        cudaHostAllocDefault);
-            cudaHostAlloc(&h_round_toks_pin, (size_t)M_VER * 4,        cudaHostAllocDefault);
+            cudaHostAlloc(&h_best_m_pin,     (size_t)V_MAX * 4,        cudaHostAllocDefault);
+            cudaHostAlloc(&h_round_toks_pin, (size_t)V_MAX * 4,        cudaHostAllocDefault);
 
             // Upload PleGpuMeta for zero-sync GPU PLE lookup!
             if (base.ple_table.loaded) {
@@ -1437,7 +2120,11 @@ struct GraphedQwen4Runner {
             }
 
         }
+        const bool want_wide = has_batch && base.ple_table.d_ram_mapped != nullptr && d_embd_mapped != nullptr && !std::getenv("EMBER_NO_WIDE");
+        const bool have_pool = want_wide && alloc_wide((max_ctx + kIdxCompRatio - 1) / kIdxCompRatio);
+        vram_note("scratch");
         if (!kv128.init(max_ctx, M_PRE)) return false;
+        vram_note("kv");
         cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
         record_40_layers(false);
         cudaStreamEndCapture(stream, &g_prefill);
@@ -1460,7 +2147,9 @@ struct GraphedQwen4Runner {
             cudaStreamEndCapture(stream, &scratch);
             cudaGraphInstantiate(&ex_mtp_kv, scratch, nullptr, nullptr, 0);
             cudaGraphDestroy(scratch);
-
+        }
+        if (has_batch) {
+            cudaGraph_t scratch;
             cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
             record_40_layers_m<M_VER>(false, false);
             cudaStreamEndCapture(stream, &scratch);
@@ -1489,13 +2178,26 @@ struct GraphedQwen4Runner {
                 cudaGraphInstantiate(&ex_prefill32_gpu, g_prefill32_gpu, nullptr, nullptr, 0);
             }
 
+            if (have_pool) {
+                cudaGraph_t gw = nullptr;
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+                record_wide();
+                const cudaError_t ce = cudaStreamEndCapture(stream, &gw);
+                const cudaError_t ie = ce == cudaSuccess ? cudaGraphInstantiate(&wd.ex, gw, nullptr, nullptr, 0) : ce;
+                wd.ready = ie == cudaSuccess;
+                std::fprintf(stderr, "[wide] %d-token prefill graph: %s, %.1f MiB scratch\n", kWideM,
+                             wd.ready ? "ready" : cudaGetErrorString(ie), wd.bytes / 1048576.0);
+            }
+
             // SINGLE-SYNC HIGH-OCCUPANCY M=3 SPECULATIVE ROUND GRAPH (ex_round3: async 60MB backup overlapped w/ MTP + 256-blk split-K!)
+            vram_note("prefill graphs");
+            if (use_df) { if (!wd.ready) return false; capture_df(); vram_note("drafter graphs"); return true; }
             if (base.ple_table.d_ram_mapped != nullptr) {
                 cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
                 // Overlap 60 MB GDN/PLE rollback snapshot on stream_bak DURING the 2 MTP steps (0.22 ms FREE!)
                 cudaEventRecord(ev_bak_fork, stream);
                 cudaStreamWaitEvent(stream_bak, ev_bak_fork, 0);
-                cudaMemcpyAsync(d_gdn_S_bak,    base.d_gdn_S,    (size_t)30 * 32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, stream_bak);
+                if (d_gdn_S_bak) cudaMemcpyAsync(d_gdn_S_bak,    base.d_gdn_S,    (size_t)30 * 32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, stream_bak);
                 cudaMemcpyAsync(d_gdn_conv_bak, base.d_gdn_conv, (size_t)30 * 8192 * 4 * 4,       cudaMemcpyDeviceToDevice, stream_bak);
                 cudaMemcpyAsync(d_ple_conv_bak, base.d_ple_conv, (size_t)8192 * 10 * 4,           cudaMemcpyDeviceToDevice, stream_bak);
 
@@ -1562,6 +2264,7 @@ struct GraphedQwen4Runner {
             cudaMemsetAsync(d_mtp_pos, 0, sizeof(int32_t), stream);
             set_mtp_min_pos(0);
         }
+        if (use_df) { df_ring.clear(); df_pending = false; }
     }
 
     // Async zero-sync GPU-driven M_PRE = 32 prefill chunk (text-only chunks -> 0 CPU PLE, 0 per-chunk WDDM sync!)
@@ -1665,7 +2368,7 @@ struct GraphedQwen4Runner {
         cudaMemcpyAsync(base.d_X,        best->X.data(),        best->X.size() * 4,        cudaMemcpyHostToDevice, stream);
         // If later generation/requests wrapped the hot VRAM ring past best->pos, restore hot slots from RAM archive!
         // Only slots overwritten by wrap need restoring. Include the two uncommitted drafts.
-        const int overwritten = std::min(best->pos, peak_pos_since_reset + M_VER - 1 - kHotKvLen);
+        const int overwritten = std::min(best->pos, peak_pos_since_reset + V_MAX - 1 - kHotKvLen);
         kv128.restore_hot_from_ram(std::max(0, best->pos - kHotKvLen), overwritten, stream);
         if (best == &snap_prefill) snap_postgen.tokens.clear();
         cudaStreamSynchronize(stream);
@@ -1772,6 +2475,20 @@ struct GraphedQwen4Runner {
         float t_ver5 = has_mtp ? time_ms([&]() {
             cudaGraphLaunch(ex_verify5, stream);
         }, 10) : 0.0f;
+        if (has_mtp && std::getenv("EMBER_VPROF")) {
+            auto width = [&](auto tag) {
+                constexpr int M = decltype(tag)::value;
+                cudaGraph_t g; cudaGraphExec_t ex;
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+                record_40_layers_m<M>(true, true);
+                cudaStreamEndCapture(stream, &g);
+                cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+                std::printf("VWIDTH M=%d %.2fms\n", M, time_ms([&]() { cudaGraphLaunch(ex, stream); }, 20));
+                cudaGraphExecDestroy(ex); cudaGraphDestroy(g);
+            };
+            width(std::integral_constant<int, 4>{}); width(std::integral_constant<int, 5>{});
+            width(std::integral_constant<int, 6>{}); width(std::integral_constant<int, 8>{});
+        }
         float t_round3 = (has_mtp && ex_round3) ? time_ms([&]() {
             cudaGraphLaunch(ex_round3, stream);
         }, 10) : 0.0f;
@@ -1888,7 +2605,7 @@ struct GraphedQwen4Runner {
 
             // M=3 verify component breakdown
             v_snap = time_ms([&]() {
-                cudaMemcpyAsync(d_gdn_S_bak, base.d_gdn_S, (size_t)30 * 32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, stream);
+                if (d_gdn_S_bak) cudaMemcpyAsync(d_gdn_S_bak, base.d_gdn_S, (size_t)30 * 32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, stream);
                 cudaMemcpyAsync(d_gdn_conv_bak, base.d_gdn_conv, (size_t)30 * 8192 * 4 * 4, cudaMemcpyDeviceToDevice, stream);
                 cudaMemcpyAsync(d_ple_conv_bak, base.d_ple_conv, (size_t)8192 * 10 * 4, cudaMemcpyDeviceToDevice, stream);
             }, 10);
@@ -1937,6 +2654,29 @@ struct GraphedQwen4Runner {
                     q4_sh_d_moe_reduce_gr_apply_m_kernel<M_VER><<<dim3(16, M_VER), 32, 0, stream>>>(d_splitk_m2, ly.sh_d.svh, d_sh_gate_m, d_moe_y_m, d_topk_w_m, d_post_m, d_X_m, 4);
                 }
             }, 10);
+        }
+        if (wd.ready) {
+            // Real activations: one launch fills every scratch buffer, then stages are timed in isolation.
+            int full = kWideM; cudaMemcpy(wd.rows, &full, 4, cudaMemcpyHostToDevice);
+            std::vector<int32_t> ids(kWideM); for (int k = 0; k < kWideM; ++k) ids[k] = 1000 + (k * 7919) % 90000;
+            cudaMemcpy(wd.toks, ids.data(), kWideM * 4, cudaMemcpyHostToDevice);
+            auto at = [&](int p, auto fn, int it) { cudaMemcpy(d_pos, &p, 4, cudaMemcpyHostToDevice); return time_ms(fn, it); };
+            auto launch = [&]() { cudaGraphLaunch(wd.ex, stream); };
+            const float w0 = at(0, launch, 3), w20 = at(20000, launch, 3);
+            const int uniq = [&]() { int n = 0; cudaMemcpy(&n, wd.nu, 4, cudaMemcpyDeviceToHost); return n; }();
+            const float gr = time_ms([&]() { for (auto& ly : L) { run_gr_wide(ly.attn_hc); run_gr_wide(ly.mlp_hc); } }, 3);
+            const float gdn = time_ms([&]() { for (auto& ly : L) if (!ly.is_qsa) wide_gdn(ly); }, 3);
+            const float step = time_ms([&]() { for (auto& ly : L) if (!ly.is_qsa) wide_gdn_step(ly); }, 3);
+            auto qsa = [&]() { for (auto& ly : L) if (ly.is_qsa) wide_qsa(ly); };
+            const float q0 = at(0, qsa, 3), q20 = at(20000, qsa, 3);
+            const float moe = time_ms([&]() { for (auto& ly : L) wide_moe_routed(ly); }, 3);
+            const float sh = time_ms([&]() { for (auto& ly : L) wide_moe_shared(ly); }, 3);
+            const float ple = time_ms([&]() { q4w_ple_lookup_kernel<<<dim3(16, kWideM), 128, 0, stream>>>(
+                static_cast<const uint8_t*>(base.ple_table.d_ram_mapped), d_ple_meta, d_ple_hist, wd.toks, wd.ple, wd.rows);
+                q4_gather_emb_m_kernel<kWideM><<<dim3(8, kWideM), 256, 0, stream>>>(d_embd_mapped, wd.toks, wd.emb); }, 5);
+            std::printf("WIDE M=%d graph@0=%.2fms (%.0f tok/s) graph@20k=%.2fms (%.0f tok/s) chunks=%d | hc=%.2f gdn=%.2f (step %.2f) qsa@0=%.2f qsa@20k=%.2f moe=%.2f shared=%.2f lookup=%.2f\n",
+                        kWideM, w0, kWideM * 1000.f / w0, w20, kWideM * 1000.f / w20, uniq, gr, gdn, step, q0, q20, moe, sh, ple);
+            reset();
         }
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -1988,6 +2728,7 @@ struct GraphedQwen4Runner {
     // A warm-up never consumes a prediction. Save only K/V from the verified
     // hidden row and the next embedding, without running attention, MoE or head.
     void warm_kv(const float* hidden, const uint16_t* next, cudaMemcpyKind kind) {
+        if (!has_mtp) return;
         cudaMemcpyAsync(d_mtp_X, hidden, 8192 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(base.d_emb_bf16, next, 2048 * sizeof(uint16_t), kind, stream);
         cudaGraphLaunch(ex_mtp_kv, stream);
@@ -2262,6 +3003,119 @@ int main(int argc, char** argv) {
             runner.pending_img_ntoks.clear();
             std::printf("IMG_OK 0\n"); std::fflush(stdout); continue;
         }
+        if (cmd == "XDUMP" || cmd == "TAPS") {
+            // XDUMP <wide|p64|step> <path> ids...  final residual streams per position, float [n][8192]
+            // TAPS wide <path> ids...              drafter context per position, float [n][5][2048]
+            std::string mode, path; iss >> mode >> path;
+            std::vector<int32_t> ids; int32_t t; while (iss >> t) ids.push_back(t);
+            FILE* fo = std::fopen(path.c_str(), "wb");
+            if (!fo) { std::printf("DUMPED 0\n"); std::fflush(stdout); continue; }
+            runner.setup_mrope(ids, runner.kv128.max_seq); runner.reset(); runner.peak_pos_since_reset = 0;
+            int64_t hp[2] = {runner.base.hist_t2, runner.base.hist_t1};
+            cudaMemcpy(runner.d_ple_hist, hp, sizeof(hp), cudaMemcpyHostToDevice);
+            const bool taps = cmd == "TAPS";
+            const size_t row_b = taps ? (size_t)ember::qwen4::kTapLayers * 2048 * 4 : (size_t)8192 * 4;
+            const int step = mode == "wide" ? ember::qwen4::kWideM : (mode == "p64" ? runner.M_PRE : 1);
+            std::vector<uint8_t> buf((size_t)step * row_b);
+            size_t done = 0;
+            while (done < ids.size()) {
+                const int rows = (int)std::min<size_t>(step, ids.size() - done);
+                const void* src = nullptr;
+                if (mode == "wide") {
+                    if (!runner.wd.ready) break;
+                    runner.prefill_wide_async(&ids[done], rows); src = taps ? (const void*)runner.wd.taps : runner.wd.X;
+                } else if (mode == "p64") {
+                    if (rows < runner.M_PRE) break;
+                    runner.prefill_m32_gpu_async(&ids[done]); src = runner.d_X_m;
+                } else { runner.step_token(ids[done], false); src = runner.base.d_X; }
+                cudaStreamSynchronize(runner.stream);
+                cudaMemcpy(buf.data(), src, (size_t)rows * row_b, cudaMemcpyDeviceToHost);
+                std::fwrite(buf.data(), row_b, rows, fo);
+                done += rows;
+            }
+            std::fclose(fo); runner.reset();
+            std::printf("DUMPED %zu\n", done); std::fflush(stdout);
+            continue;
+        }
+        if (cmd == "KPROF") { runner.kernel_profile(); std::printf("KPROFED\n"); std::fflush(stdout); continue; }
+        if (cmd == "VCHECK") { // VCHECK 8 ids: width 8 against two passes of width 4, after each layer
+            int32_t ids[8]; for (auto& x : ids) iss >> x;
+            auto pass = [&](int layers, bool wide8, std::vector<float>& out) {
+                runner.reset(); runner.dbg_layers = layers; out.resize(8 * 8192);
+                const int step = wide8 ? 8 : 4;
+                for (int at = 0; at < 8; at += step) {
+                    int64_t hp[2] = {runner.base.hist_t2, runner.base.hist_t1};
+                    cudaMemcpy(runner.d_ple_hist, hp, 16, cudaMemcpyHostToDevice);
+                    cudaMemcpy(runner.d_pos, &at, 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(runner.d_round_toks, ids + at, step * 4, cudaMemcpyHostToDevice);
+                    auto go = [&](auto tag) {
+                        using namespace ember::qwen4; constexpr int M = decltype(tag)::value;
+                        q4_gather_emb_m_kernel<M><<<dim3(8, M), 256, 0, runner.stream>>>(runner.d_embd_mapped, runner.d_round_toks, runner.d_emb_m);
+                        q4_ple_gpu_lookup_m_kernel<M><<<dim3(16, M), 128, 0, runner.stream>>>(
+                            static_cast<const uint8_t*>(runner.base.ple_table.d_ram_mapped), runner.d_ple_meta, runner.d_ple_hist, runner.d_round_toks, runner.d_ple_m);
+                        runner.record_40_layers_m<M>(layers == 40, false);
+                    };
+                    if (wide8) go(std::integral_constant<int, 8>{}); else go(std::integral_constant<int, 4>{});
+                    cudaStreamSynchronize(runner.stream);
+                    cudaMemcpy(out.data() + at * 8192, runner.d_X_m, (size_t)step * 8192 * 4, cudaMemcpyDeviceToHost);
+                    if (layers == 40) {
+                        int best[8]; cudaMemcpy(best, runner.d_best_ids_m, step * 4, cudaMemcpyDeviceToHost);
+                        std::printf("VCHECK width %d best:", step); for (int m = 0; m < step; ++m) std::printf(" %d", best[m]); std::printf("\n");
+                    }
+                    runner.advance_host(ids + at, step);
+                }
+                runner.dbg_layers = 40;
+            };
+            std::vector<float> a, b;
+            for (int n = 1; n <= 40; n = n < 6 ? n + 1 : (n < 40 ? std::min(40, n + 8) : 41)) {
+                pass(n, false, a); pass(n, true, b);
+                std::printf("VCHECK layers=%d rel:", n);
+                for (int m = 0; m < 8; ++m) {
+                    double d = 0, q = 0; for (int k = 0; k < 8192; ++k) { const double x = a[m * 8192 + k], y = b[m * 8192 + k]; d += (x - y) * (x - y); q += x * x; }
+                    std::printf(" %.4f", std::sqrt(d / q));
+                }
+                std::printf("\n");
+            }
+            if (runner.use_df) { // the recorded tail graph, then one drafter pass, stage by stage
+                auto stat = [&](const char* name, const float* d, size_t n) {
+                    std::vector<float> v(n); cudaMemcpy(v.data(), d, n * 4, cudaMemcpyDeviceToHost);
+                    double q = 0; size_t bad = 0; for (float x : v) { if (std::isfinite(x)) q += (double)x * x; else ++bad; }
+                    std::printf("VCHECK %-10s rms %.5f nonfinite %zu/%zu\n", name, std::sqrt(q / n), bad, n);
+                };
+                runner.reset(); std::vector<int32_t> none; size_t cur = 0;
+                std::vector<int32_t> pr(ids, ids + 8), more = pr; more.insert(more.end(), pr.begin(), pr.end()); more.insert(more.end(), pr.begin(), pr.end());
+                std::printf("VCHECK tail-only first token %d\n", runner.df_prefill(pr, 0, 1, 0, cur, none));
+                stat("tail X", runner.d_X_m, 8 * 8192); stat("taps", runner.d_taps_m, 8 * ember::qwen4::kDfTapDim); stat("ctx", runner.df.ctx, 8 * 2048); stat("ctxkv", runner.df.ctxkv, 8 * 2560);
+                runner.reset(); std::printf("VCHECK wide+tail first token %d\n", runner.df_prefill(more, 0, 1, 0, cur, none));
+                stat("wide X", runner.wd.X, 16 * 8192); stat("wide taps", runner.wd.taps, 16 * ember::qwen4::kDfTapDim); stat("tail X", runner.d_X_m, 8 * 8192);
+                cudaMemcpy(runner.d_round_toks, ids, 4, cudaMemcpyHostToDevice);
+                runner.record_df_draft(); cudaStreamSynchronize(runner.stream);
+                stat("draft h", runner.df.x, 8 * 2048); stat("logits", runner.d_logits_m, 8 * 248320); stat("attn", runner.df.po, 1024); stat("prob", runner.df.prob, 8);
+                int t[8]; cudaMemcpy(t, runner.d_round_toks, 32, cudaMemcpyDeviceToHost); std::printf("VCHECK draft"); for (int x : t) std::printf(" %d", x); std::printf("\n");
+            }
+            runner.reset(); std::printf("VCHECKED\n"); std::fflush(stdout);
+            continue;
+        }
+        if (cmd == "HEADDUMP") { // HEADDUMP <path>: dense lm_head, half [2048][248320], from unit vectors
+            std::string path; iss >> path;
+            constexpr int M = ember::qwen4::GraphedQwen4Runner::M_VER;
+            FILE* fo = std::fopen(path.c_str(), "wb");
+            std::vector<float> in(M * 2048), out((size_t)M * 248320); std::vector<half> hv(out.size());
+            for (int b = 0; fo && b < 2048; b += M) {
+                std::fill(in.begin(), in.end(), 0.f);
+                const int n = std::min(M, 2048 - b);
+                for (int m = 0; m < n; ++m) in[m * 2048 + b + m] = 64.f;
+                cudaMemcpy(runner.d_h_m, in.data(), in.size() * 4, cudaMemcpyHostToDevice);
+                runner.run_exl3_m<M>(runner.lm_head, runner.d_h_m, runner.d_logits_m, 2048, 248320, 1);
+                cudaStreamSynchronize(runner.stream);
+                cudaMemcpy(out.data(), runner.d_logits_m, out.size() * 4, cudaMemcpyDeviceToHost);
+                for (size_t k = 0; k < (size_t)n * 248320; ++k) hv[k] = __float2half(out[k]); // scaled by 64
+                std::fwrite(hv.data(), 2, (size_t)n * 248320, fo);
+            }
+            if (fo) std::fclose(fo);
+            std::printf("DUMPED 2048\n"); std::fflush(stdout);
+            continue;
+        }
         if (cmd == "PROFILE") {
             runner.reset();
             runner.profile_components();
@@ -2333,11 +3187,40 @@ int main(int argc, char** argv) {
             runner.reset();
             double kl_sum = 0, nll_sum = 0; long n = 0, top1 = 0;
             std::vector<int> idx(248320);
+            // EMBER_SCORE_MODE=wide|p64 scores the batched prefill paths instead of single-token stepping.
+            const char* sm = std::getenv("EMBER_SCORE_MODE");
+            const int chunk = !sm ? 1 : std::string(sm) == "wide" ? ember::qwen4::kWideM : runner.M_PRE;
+            static float* h_batch = nullptr; static float* d_keep = nullptr;
+            if (chunk > 1 && !h_batch) { cudaMallocHost(&h_batch, (size_t)8 * 248320 * sizeof(float)); cudaMalloc(&d_keep, (size_t)runner.M_PRE * 8192 * 4); }
+            if (chunk > 1) { int64_t hp[2] = {runner.base.hist_t2, runner.base.hist_t1}; cudaMemcpy(runner.d_ple_hist, hp, sizeof(hp), cudaMemcpyHostToDevice); runner.peak_pos_since_reset = 0; }
+            size_t chunk_at = 0, chunk_n = 0; const float* chunk_x = nullptr; size_t group = (size_t)-1;
             for (size_t p = 0; p + 1 < seq.size(); ++p) {
                 const bool want = (int)p >= score_from;
+                if (chunk > 1 && p == chunk_at + chunk_n) {
+                    chunk_at = p; group = (size_t)-1;
+                    const size_t left = seq.size() - 1 - p;
+                    if (chunk == ember::qwen4::kWideM) { chunk_n = std::min<size_t>(chunk, left); runner.prefill_wide_async(&seq[p], (int)chunk_n); chunk_x = runner.wd.X; }
+                    else if (left >= (size_t)chunk) {
+                        chunk_n = chunk; runner.prefill_m32_gpu_async(&seq[p]);
+                        cudaMemcpyAsync(d_keep, runner.d_X_m, (size_t)chunk * 8192 * 4, cudaMemcpyDeviceToDevice, runner.stream); chunk_x = d_keep;
+                    } else { chunk_n = 1; chunk_x = nullptr; }
+                    cudaStreamSynchronize(runner.stream);
+                }
+                if (chunk > 1 && chunk_x) {
+                    if (!want) continue;
+                    const size_t r = p - chunk_at;
+                    if (r / 8 != group) {
+                        group = r / 8;
+                        cudaMemcpyAsync(runner.d_X_m, chunk_x + group * 8 * 8192, (size_t)8 * 8192 * 4, cudaMemcpyDeviceToDevice, runner.stream);
+                        runner.head_rows8();
+                        cudaMemcpy(h_batch, runner.d_logits_m, (size_t)8 * 248320 * sizeof(float), cudaMemcpyDeviceToHost);
+                    }
+                    std::memcpy(h_logits, h_batch + (r % 8) * 248320, 248320 * sizeof(float));
+                } else {
                 if (!want) { runner.step_token(seq[p], false); continue; }
                 runner.step_token(seq[p], true);
                 cudaMemcpy(h_logits, runner.base.d_logits, 248320 * sizeof(float), cudaMemcpyDeviceToHost);
+                }
                 float mx = -1e30f; int am = 0;
                 for (int v = 0; v < 248320; ++v) if (h_logits[v] > mx) { mx = h_logits[v]; am = v; }
                 double se = 0; for (int v = 0; v < 248320; ++v) se += std::exp((double)(h_logits[v] - mx));
@@ -2403,6 +3286,13 @@ int main(int argc, char** argv) {
             for (size_t q = 0; q < prompt.size(); ++q) if (prompt[q] == 248056) { last_pad = q; any_pad = true; }
             // Leave three verification chunks for the prefix snapshot and final prediction.
             bool saved_prefill_snap = false;
+            if (runner.use_df && prompt.size() >= pi + runner.V_MAX) {
+                std::vector<int32_t> cut_toks;
+                next_tok = runner.df_prefill(prompt, pi, any_pad ? 0 : 1, any_pad ? last_pad + 1 : 0, img_cursor, cut_toks);
+                final_logits = runner.d_logits_m + (size_t)(runner.V_MAX - 1) * ember::qwen4::kVocab;
+                saved_prefill_snap = true;
+                pi = prompt.size();
+            } else if (runner.use_df) runner.df.set_min_pos((int)prompt.size(), runner.stream); // tiny suffix: no drafter context
             if (runner.has_mtp && runner.ex_prefill8 != nullptr) {
                 const size_t initial = pi;
                 size_t bulk_end = (prompt.size() > 9) ? (prompt.size() - 9) : 0;
@@ -2415,6 +3305,20 @@ int main(int argc, char** argv) {
                     }
                 }
                 bool use_gpu_async = (runner.ex_prefill32_gpu != nullptr && (!any_pad || pi > last_pad));
+                int wide_rows = 0;
+                if (use_gpu_async && pi < bulk_end && runner.wide_fits((int)(bulk_end - pi))) {
+                    int64_t hp[2] = {runner.base.hist_t2, runner.base.hist_t1};
+                    cudaMemcpyAsync(runner.d_ple_hist, hp, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, runner.stream);
+                    int queued = 0;
+                    while (pi < bulk_end && runner.wide_fits((int)(bulk_end - pi))) {
+                        wide_rows = (int)std::min<size_t>(ember::qwen4::kWideM, bulk_end - pi);
+                        runner.prefill_wide_async(&prompt[pi], wide_rows);
+                        pi += wide_rows;
+                        if (++queued % 4 == 0) cudaStreamSynchronize(runner.stream);
+                    }
+                    wide_rows = runner.finish_wide(wide_rows);
+                }
+                const size_t after_wide = pi;
                 if (use_gpu_async && pi + runner.M_PRE <= bulk_end) {
                     int64_t hp[2] = {runner.base.hist_t2, runner.base.hist_t1};
                     cudaMemcpyAsync(runner.d_ple_hist, hp, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, runner.stream);
@@ -2436,7 +3340,7 @@ int main(int argc, char** argv) {
                         pi += runner.M_PRE;
                     }
                 }
-                int last_rows = pi > initial ? runner.M_PRE : 0;
+                int last_rows = pi > after_wide ? runner.M_PRE : (wide_rows ? wide_rows : (pi > initial ? runner.M_PRE : 0));
                 if (bulk_end >= pi + 13) {
                     last_rows = (int)(bulk_end - pi);
                     runner.prefill_m8(&prompt[pi], img_cursor, last_rows);
@@ -2526,7 +3430,8 @@ int main(int argc, char** argv) {
             int n_gen = 0;
             int n_rounds = 0;
             int sum_acc  = 0;
-            if (runner.has_mtp && runner.ex_round3 != nullptr) {
+            if (runner.use_df || (runner.has_mtp && runner.ex_round3 != nullptr)) {
+                const int width = runner.use_df ? runner.V_MAX : runner.M_VER;
                 // SINGLE-SYNC SPECULATIVE DECODING (ex_round3: draft2 + GPU PLE + verify3 in 1 sync!)
                 while (n_gen < max_new) {
                     if (next_tok == 248044 || next_tok == 248046) break;
@@ -2536,15 +3441,16 @@ int main(int argc, char** argv) {
                         std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
                     }
-                    if (n_gen + 1 >= max_new || runner.base.pos >= runner.base.max_seq - runner.M_VER - 1) {
+                    if (n_gen + 1 >= max_new || runner.base.pos >= runner.base.max_seq - width - 1) {
                         if (n_gen != 0) std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
                         ++n_gen;
                         break;
                     }
-                    int32_t acc[runner.M_VER];
+                    int32_t acc[runner.V_MAX];
                     int32_t bonus_tok = 0;
-                    int n_acc = runner.spec_round_m3(next_tok, temp, top_p, top_k, rep_pen, pres_pen, n_gen, max_new - n_gen, acc, bonus_tok);
+                    int n_acc = runner.use_df ? runner.spec_round_df(next_tok, temp, top_p, top_k, rep_pen, pres_pen, n_gen, max_new - n_gen, acc, bonus_tok)
+                                              : runner.spec_round_m3(next_tok, temp, top_p, top_k, rep_pen, pres_pen, n_gen, max_new - n_gen, acc, bonus_tok);
                     if (runner.base.pos > runner.peak_pos_since_reset) runner.peak_pos_since_reset = runner.base.pos;
                     for (int k = 0; k < n_acc; ++k) executed_tokens.push_back(acc[k]);
                     ++n_rounds;
@@ -2569,6 +3475,7 @@ int main(int argc, char** argv) {
                     }
                     next_tok = bonus_tok;
                 }
+                if (runner.use_df) runner.df_settle();
             } else if (runner.has_mtp && !stochastic && !penalties) {
                 // MTP SPECULATIVE DECODING (K=2 drafts, M=3 verify — optimal for 97.5% step-1 MTP, 100% BIT-EXACT!)
                 while (n_gen < max_new) {
