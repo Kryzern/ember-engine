@@ -4,12 +4,31 @@
 
 A standalone Windows CUDA inference engine built for running large local models fast on 16 GB consumer GPUs:
 
-- **v2.0.1 — [Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B) (`Qwen4-35B-A3B` EXL3):** Mixed-precision EXL3 MoE kernels, up to 128K Q4 KV with QSA sparse indexing, `M_VER=3` MTP speculative decoding (with Qwen `1207` `mtp6` override support), and lazy vision with 128-image LRU caching.
+- **v2.1.0 ([Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B), `Qwen4-35B-A3B` EXL3):** Mixed-precision EXL3 MoE kernels, 1024-token INT8 wide prefill, up to 128K Q4 KV with QSA sparse indexing, optional DFlash2 8-token block drafter (with `M_VER=3` MTP fallback and Qwen `1207` `mtp6` override support), and lazy vision with 128-image LRU caching.
 - **v1.x — [Ember-2-Mini](https://huggingface.co/Kryzern/Ember-2-Mini-GGUF) (`Inkling-2-Mini` GGUF):** `IQ4_NL` DFlash2 speculative decoding, static 128K context on 16 GB, and `0.3s` native vision.
 
 ---
 
 ## Ember-4-35B-A3B (`Qwen4-35B-A3B` EXL3) on RTX 5070 Ti (16 GB Windows)
+
+### v2.1.0: DFlash2 drafter and 1024-token wide prefill
+
+This release adds support for the 8-token DFlash2 block drafter (`EMBER_DFLASH2=<dir>`, tested with `RadixArk/Qwen4-35B-A3B-Dflash2`) alongside a new 1024-token INT8 wide prefill graph. It quantizes the 5-layer drafter to INT8 on load (~300 MiB VRAM), keeps the candidate-selector codebooks in mapped host RAM, and picks the verification width (`2, 3, 4, 6, 8`) dynamically per round from startup timings and acceptance rate.
+
+On the prefill side, bulk chunks now run through `m16n8k32` INT8 tensor cores with direct bit-window EXL3 trellis decoding, 64-token expert batches, blocked tensor-core GDN updates, and a one-layer cold-block mirror past the 64K ring so archived blocks are only read over PCIe once per layer. In DFlash2 mode, the worker also defers accepted-token GDN state updates into the start of the next round (saving ~130 MiB VRAM) and uses faster tensor-core hyper-connection kernels during verification. Set `EMBER_DFLASH2=0` (or leave it unset) to keep using the built-in MTP drafter.
+
+Matched 12-prompt-per-category greedy runs (256 output tokens, 131,072 max context, 12.99 King model on RTX 5070 Ti):
+
+| Benchmark | v2.0.1 (MTP) | v2.1.0 (DFlash2 + wide prefill) |
+|---|---:|---:|
+| Decode, code (12 prompts) | 347.0 tok/s | **492.9 tok/s** |
+| Decode, chat (12 prompts) | 299.1 tok/s | **337.7 tok/s** |
+| Decode, prose (12 prompts) | 260.2 tok/s | **270.3 tok/s** |
+| Prefill, 16K | ~2,245 tok/s | **6,645 tok/s** |
+| Prefill, 80K | 2,140 tok/s | **6,307 tok/s** |
+| Prefill, 120K | N/A | **6,326 tok/s** |
+
+On 24,675 held-out positions against the 6.05-bpw teacher, the INT8 wide prefill path measured 0.0248 KL and 96.04% top-1 agreement (compared to 0.0234 KL and 96.13% top-1 on the original 64-token path, with NLL 0.6872 vs 0.6874). Needle recall passed at 10%, 50%, and 90% depth at 3K, 80K, and 120K context.
 
 ### v2.0.1: Qwen4 runtime update
 
@@ -54,11 +73,16 @@ Quality (`24,675` held-out tokens across 6 domains vs `6.05 bpw` reference teach
    ```bash
    hf download Kryzern/Ember-4-35B-A3B --local-dir Ember-4-35B-A3B
    ```
-3. Run:
+3. Optionally download the DFlash2 drafter for faster speculative decoding:
+   ```bash
+   hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2
+   set EMBER_DFLASH2=.\Qwen4-35B-A3B-Dflash2
+   ```
+4. Run:
    ```cmd
    ember_qwen4.bat .\Ember-4-35B-A3B
    ```
-4. Point any OpenAI client (Pi, Open WebUI, Continue, Cline, curl) at `http://127.0.0.1:19124/v1`.
+5. Point any OpenAI client (Pi, Open WebUI, Continue, Cline, curl) at `http://127.0.0.1:19124/v1`.
 
 Requirements: Windows 10/11, NVIDIA RTX 30/40/50 series or A100 (`sm_80`, `sm_86`, `sm_89`, `sm_120a` native cubins built in; tuned and tested on RTX 5070 Ti, 30/40/A100 untested on hardware) with CUDA 13 driver, 16 GB+ VRAM, 32 GB+ system RAM (for the `14.60 GiB` 6-bit n-gram table), Python 3.10+ (stdlib only; `pillow` optional for vision).
 
