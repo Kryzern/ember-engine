@@ -89,8 +89,11 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
 
     const char* lh_env = std::getenv("EMBER_LAYERS_HOST");
     const bool layers_host = lh_env && lh_env[0] == '1';
-    if (layers_host) {
-        std::fprintf(stderr, "[GLIMMER-LOADER] EMBER_LAYERS_HOST=1: layer weights in mapped pinned RAM (teacher mode)\n");
+    const char* hl_env = std::getenv("EMBER_HOST_LAYERS");
+    const int host_first_n = layers_host ? 999 : (hl_env ? std::atoi(hl_env) : 0);
+    if (host_first_n > 0) {
+        std::fprintf(stderr, "[GLIMMER-LOADER] Host-mapped layer mode: first %d layers' trellises in pinned RAM\n",
+                     host_first_n);
     }
 
     std::vector<SafetensorsFile> shards;
@@ -132,11 +135,21 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
                 embd_cursor = align256(embd_cursor + sz);
                 continue;
             }
-            if (layers_host && e.name.find(".trellis") != std::string::npos &&
+            if (host_first_n > 0 && e.name.find(".trellis") != std::string::npos &&
                 e.name.rfind("lm_head.", 0) != 0) {
-                plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, hlayer_cursor, 2, e.dtype, e.shape});
-                hlayer_cursor = align256(hlayer_cursor + sz);
-                continue;
+                bool to_host = (host_first_n >= 999);
+                if (!to_host) {
+                    const size_t lp = e.name.find(".layers.");
+                    if (lp != std::string::npos) {
+                        const int li = std::atoi(e.name.c_str() + lp + 8);
+                        if (li < host_first_n) to_host = true;
+                    }
+                }
+                if (to_host) {
+                    plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, hlayer_cursor, 2, e.dtype, e.shape});
+                    hlayer_cursor = align256(hlayer_cursor + sz);
+                    continue;
+                }
             }
             plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, vram_cursor, 1, e.dtype, e.shape});
             vram_cursor = align256(vram_cursor + sz);
