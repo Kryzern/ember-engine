@@ -6,9 +6,9 @@
 //   - Hybrid KV cache: 39 lossless FP16 sliding-window rings (2048 + one prefill chunk) + 13 global NoPE Q4_0, in VRAM as far
 //     as it fits (the tail of very long contexts goes to mapped host RAM instead of spilling the whole engine)
 //   - Native EXL3 DFlash-2 block-16 speculative decoding (0.91 GiB VRAM + 197 MiB host codebooks): INT8 drafter, best-first
-//     speculative tree, throughput-optimal verification widths (2, 4, 8, 12, 16), exact greedy + stochastic sampling
+//     speculative tree, 16-row verification, exact greedy + stochastic (rejection sampling) decoding
 //   - Wide INT8 Tensor Core (m16n8k32) EXL3 batched prefill (256 rows per graph) with FP16 Tensor Core attention
-//   - Native GPU Top-64 sampler (matches Glimmer's default top_k=64) + exact host fallback
+//   - Exact temperature / top_k / top_p sampling over the whole vocabulary (GPU candidate lists + tail mass, host fallback)
 //   - Commands: GEN, GENS, GENX, SCORE, PROFILE, KPROF, DFSET, QUIT
 
 #include "glimmer_loader.hpp"
@@ -60,20 +60,61 @@ __global__ void gl_commit_round_kernel(int32_t* d_pos, int pos, int32_t* d_df_po
     *d_pos = pos; *d_df_pos = df_pos; *d_df_valid = path.n;
     for (int k = 0; k < kTreeDepth; ++k) d_row_map[k] = path.node[k];
 }
-__global__ void gl_begin_draft_kernel(int32_t* d_df_toks, int32_t tok0, int32_t* d_df_pos, int df_pos, float* d_beta, float beta) {
-    d_df_toks[0] = tok0; *d_df_pos = df_pos; *d_beta = beta;
+__global__ void gl_begin_draft_kernel(int32_t* d_df_toks, int32_t tok0, int32_t* d_df_pos, int df_pos, GlDraftCtl* d_ctl, GlDraftCtl ctl) {
+    d_df_toks[0] = tok0; *d_df_pos = df_pos; *d_ctl = ctl;
 }
 
-// What the host needs to know about a draft, read back in one copy
-struct GlDraft {
-    int32_t toks[kMaxVer];
-    float   prob[kMaxVer];
-    GlTree  tree;
+// Distribution a token is sampled from: temperature, then top_k, then top_p. Weights are not normalized: `mass` is their sum
+// and includes `rest`, the mass of tokens that are part of the distribution but not listed.
+struct GlTarget {
+    std::vector<int32_t> id;
+    std::vector<double>  p;
+    double mass = 0.0, rest = 0.0;
 };
-__global__ void gl_pack_draft_kernel(const int32_t* toks, const float* prob, const GlTree* tree, GlDraft* out) {
-    for (int m = 0; m < kMaxVer; ++m) { out->toks[m] = toks[m]; out->prob[m] = prob[m]; }
-    out->tree = *tree;
+
+// Total variation distance between the top_p nuclei (temp = 1) of a reference and of `logits`. The reference is only known by its
+// `n` best log-probabilities (ids / lp, descending): tokens outside of them count as one lump. If they do not reach top_p, both
+// nuclei are normalized by top_p itself, which is off by less than the probability of one of those tokens.
+static double top_p_tv(const float* logits, double lse, const int32_t* ids, const float* lp, int n, double top_p) {
+    double cum = 0.0;
+    int keep = 0;
+    while (keep < n && cum < top_p) cum += std::exp((double)lp[keep++]);
+    const bool   closed = cum >= top_p;
+    const double pz = closed ? cum : top_p;
+    // Student nucleus: a token is in it if the tokens in front of it hold less than top_p
+    static std::vector<std::pair<float, int32_t>> top;
+    size_t m = 0;
+    double qz = 0.0;
+    std::vector<double> q(n, 0.0);
+    auto better = [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
+    for (size_t want = 256; qz < top_p; want *= 8) {
+        top.resize(kVocab);
+        for (int v = 0; v < kVocab; ++v) top[v] = {logits[v], v};
+        want = std::min<size_t>(want, kVocab);
+        std::partial_sort(top.begin(), top.begin() + want, top.end(), better);
+        for (m = 0, qz = 0.0; m < want && qz < top_p; ++m) qz += std::exp((double)(float)(top[m].first - lse));
+        if (want == (size_t)kVocab) break;
+    }
+    if (!closed) qz = top_p;
+    double p_in = 0.0, q_in = 0.0, d = 0.0;
+    for (int k = 0; k < n; ++k) {
+        const auto it = std::find_if(top.begin(), top.begin() + m, [&](const auto& e) { return e.second == ids[k]; });
+        const double qk = it != top.begin() + m ? std::exp((double)(float)(it->first - lse)) / qz : 0.0;
+        const double pk = k < keep ? std::exp((double)lp[k]) / pz : 0.0;
+        d += std::fabs(pk - qk); p_in += pk; q_in += qk;
+    }
+    return 0.5 * (d + std::fabs(p_in - q_in)); // the lumps are 1 - p_in and 1 - q_in
 }
+
+struct GlGenParams {
+    float temp     = 0.0f;
+    float top_p    = 0.95f;
+    int   top_k    = 0;     // <= 0: off
+    float rep_pen  = 1.0f;
+    float pres_pen = 0.0f;
+    bool penalties()  const { return rep_pen != 1.0f || pres_pen != 0.0f; }
+    bool stochastic() const { return temp > 1e-4f && top_k != 1; }
+};
 
 struct GlimmerRunner {
     GlimmerExl3Model model;
@@ -91,21 +132,20 @@ struct GlimmerRunner {
     bool use_df         = false;
     int  tap_shift      = 1;              // Default 1: tap input to {2,14,26,38,50} = output of {1,13,25,37,49}
     int  tap_layers[5]  = {2, 14, 26, 38, 50};
-    int   fixed_df_width = 0;             // 0 = throughput-optimal; >0 = force width
+    int   df_width       = 16;            // nodes to verify, see kVerWidths
     // Selector score -> P(the target picks this child) = softmax(beta * score). Fitted on 14K draft positions of 12 prompts:
     // the predicted number of accepted tokens is within 3% of the real one for every tree size from 4 to 32 nodes.
-    // df_bias tracks how predictable the current text is.
     float df_beta        = 3.75f;
-    float df_bias        = 0.0f;          // reset per generation
-    float df_expect      = 1.0f;          // expected accepted tokens at the width picked last
+    // Stochastic targets: children are drawn from softmax(df_q_beta * score). Sharp, so that only near ties are really random.
+    float df_q_beta      = 9.0f;
 
-    static constexpr int kVerWidths[]  = {2, 4, 8, 12, 16};
-    static constexpr int kNumVer       = 5;
+    // Every round verifies the whole tree: 16 rows cost 7% more than 8 and accept 14% (prose) to 45% (code) more tokens. Two rows
+    // end the prefill, eight are for experiments (DFSET).
+    static constexpr int kVerWidths[]  = {2, 8, 16};
+    static constexpr int kNumVer       = 3;
     static constexpr int kCtxWidths[]  = {4, 8, 16};
     static constexpr int kNumCtx       = 3;
-    float t_ver[kNumVer] = {19.7f, 19.7f, 19.7f, 22.3f, 22.8f}; // ms, measured by measure_round_costs()
-    float t_fixed        = 3.5f;                                // ms, draft + context injection
-    bool    draft_queued = false;         // draft for (queued_tok, queued_pos) is already on the stream
+    bool    round_queued = false;         // the round for (queued_tok, queued_pos) is already on the stream
     int32_t queued_tok   = 0;
     int     queued_pos   = 0;
 
@@ -130,8 +170,8 @@ struct GlimmerRunner {
 
     int sm_count = 70;
 
-    // Left free by the KV cache: graph instantiation, WDDM headroom and fluctuations of the desktop
-    static constexpr size_t kVramReserve = 280ull << 20;
+    // Left free by the KV cache: 150 MiB of headroom for WDDM + 40 MiB for CUDA graphs (2 MiB each, half of them captured later)
+    static constexpr size_t kVramReserve = 190ull << 20;
 
     static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
     static constexpr int    kXsRows = 5 * kXs13;
@@ -148,10 +188,12 @@ struct GlimmerRunner {
     float   *d_am_v     = nullptr; // [kMaxVer, kSampleTiles]
     int32_t *d_am_i     = nullptr; // [kMaxVer, kSampleTiles]
     int32_t *d_pred_id  = nullptr; // [kMaxVer]
-    float   *d_tk_tile_v = nullptr; // [kMaxVer, kSampleTiles, kTopKMax]
-    int32_t *d_tk_tile_i = nullptr; // [kMaxVer, kSampleTiles, kTopKMax]
-    float   *d_tk_v     = nullptr; // [kMaxVer, kTopKMax]
-    int32_t *d_tk_i     = nullptr; // [kMaxVer, kTopKMax]
+    float   *d_tk_tile_v = nullptr; // [kDfSlots, kSampleTiles, kDfTop]
+    int32_t *d_tk_tile_i = nullptr; // [kDfSlots, kSampleTiles, kDfTop]
+    float   *d_tk_v     = nullptr; // [kDfSlots, kDfTop]
+    int32_t *d_tk_i     = nullptr; // [kDfSlots, kDfTop]
+    int     *d_hist     = nullptr; // [kMaxVer, kCandBins] all zero between uses
+    GlCand  *d_cand     = nullptr; // [kMaxVer]
     int     *d_last     = nullptr; // [kVocab] penalty history
     int32_t *d_df_toks  = nullptr; // [kMaxVer]
 
@@ -163,8 +205,8 @@ struct GlimmerRunner {
     int32_t *h_pred_id  = nullptr;
     GlDraft *h_draft    = nullptr;
     GlTree  *h_linear   = nullptr;
-    float   *h_tk_v     = nullptr;
-    int32_t *h_tk_i     = nullptr;
+    GlCand  *h_cand     = nullptr;
+    float   *h_row      = nullptr; // [kVocab] logits of one row, for the rare distribution kCandMax tokens do not cover
 
     // CUDA Graphs
     // A forward pass has one graph per context range, so that no layer launches an attention kernel without work:
@@ -293,8 +335,9 @@ struct GlimmerRunner {
         if (const char* ts = std::getenv("EMBER_DFLASH2_TAP_SHIFT")) tap_shift = std::atoi(ts);
         const int base_taps[5] = {1, 13, 25, 37, 49};
         for (int s = 0; s < 5; ++s) tap_layers[s] = std::min(kLayers - 1, std::max(0, base_taps[s] + tap_shift));
-        if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) fixed_df_width = std::atoi(fw);
+        if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) df_width = std::atoi(fw) > 0 ? std::atoi(fw) : kMaxVer;
         if (const char* be = std::getenv("EMBER_DFLASH2_BETA")) df_beta = (float)std::atof(be);
+        if (const char* qb = std::getenv("EMBER_DFLASH2_QBETA")) df_q_beta = std::max(0.01f, (float)std::atof(qb));
 
         std::string df_path;
         const char* df_env = std::getenv("EMBER_DFLASH2");
@@ -325,10 +368,12 @@ struct GlimmerRunner {
             dev_alloc(d_am_v,     (size_t)kMaxVer * kSampleTiles) &&
             dev_alloc(d_am_i,     (size_t)kMaxVer * kSampleTiles) &&
             dev_alloc(d_pred_id,  kMaxVer) &&
-            dev_alloc(d_tk_tile_v, (size_t)kMaxVer * kSampleTiles * kTopKMax) &&
-            dev_alloc(d_tk_tile_i, (size_t)kMaxVer * kSampleTiles * kTopKMax) &&
-            dev_alloc(d_tk_v,     (size_t)kMaxVer * kTopKMax) &&
-            dev_alloc(d_tk_i,     (size_t)kMaxVer * kTopKMax) &&
+            dev_alloc(d_tk_tile_v, (size_t)kDfSlots * kSampleTiles * kDfTop) &&
+            dev_alloc(d_tk_tile_i, (size_t)kDfSlots * kSampleTiles * kDfTop) &&
+            dev_alloc(d_tk_v,     (size_t)kDfSlots * kDfTop) &&
+            dev_alloc(d_tk_i,     (size_t)kDfSlots * kDfTop) &&
+            dev_alloc(d_hist,     (size_t)kMaxVer * kCandBins) &&
+            dev_alloc(d_cand,     kMaxVer) &&
             dev_alloc(d_last,     kVocab) &&
             dev_alloc(d_df_toks,  kMaxVer) &&
             dev_alloc(d_tree,     1) &&
@@ -347,8 +392,8 @@ struct GlimmerRunner {
         cudaHostAlloc(&h_draft,   sizeof(GlDraft),           cudaHostAllocDefault);
         cudaHostAlloc(&h_linear,  sizeof(GlTree),            cudaHostAllocDefault);
         h_linear->set_linear();
-        cudaHostAlloc(&h_tk_v,    kMaxVer * kTopKMax * sizeof(float),   cudaHostAllocDefault);
-        cudaHostAlloc(&h_tk_i,    kMaxVer * kTopKMax * sizeof(int32_t), cudaHostAllocDefault);
+        cudaHostAlloc(&h_cand,    kMaxVer * sizeof(GlCand),  cudaHostAllocDefault);
+        cudaHostAlloc(&h_row,     kVocab * sizeof(float),    cudaHostAllocDefault);
 
         // The KV cache comes last and takes what is left
         if (!kv.init(max_seq, kVramReserve)) {
@@ -357,7 +402,6 @@ struct GlimmerRunner {
         }
 
         capture_graphs();
-        if (use_df) measure_round_costs();
 
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
@@ -369,7 +413,7 @@ struct GlimmerRunner {
     }
 
     // -------------------------------------------------------------------------
-    // Core Forward Pass Recording (M = 1, 2, 4, 8, 12, 16)
+    // Core Forward Pass Recording (M = 1, 2, 8, 16)
     // -------------------------------------------------------------------------
     int split_attn() const { return gl_pick_split(2 * kQDim + 2 * kKvDim, sm_count); }
     int split_sub()  const { return gl_pick_split(kH, sm_count); }
@@ -408,7 +452,7 @@ struct GlimmerRunner {
         b.add(ly.k,         xrot_slot<M>(1), d_part + n * kQDim,                kH, kKvDim, sp);
         b.add(ly.v,         xrot_slot<M>(2), d_part + n * (kQDim + kKvDim),     kH, kKvDim, sp);
         b.add(ly.attn_gate, xrot_slot<M>(3), d_part + n * (kQDim + 2 * kKvDim), kH, kQDim,  sp);
-        launch_gl_exl3_batch<M>(stream, b, sm_count);
+        launch_gl_exl3_batch<M>(stream, b);
     }
 
     // QK-norm + RoPE/NoPE + KV store
@@ -487,7 +531,7 @@ struct GlimmerRunner {
     void step_sub(const Exl3Linear& W, int K) {
         GlExl3Batch<> b;
         b.add(W, d_xrot_h, d_part, K, kH, split_sub());
-        launch_gl_exl3_batch<M>(stream, b, sm_count);
+        launch_gl_exl3_batch<M>(stream, b);
     }
 
     template <int M>
@@ -496,7 +540,7 @@ struct GlimmerRunner {
         GlExl3Batch<> b;
         b.add(ly.mlp_gate, xrot_slot<M>(0), d_part,                       kH, kI, sp);
         b.add(ly.mlp_up,   xrot_slot<M>(1), d_part + (size_t)sp * M * kI, kH, kI, sp);
-        launch_gl_exl3_batch<M>(stream, b, sm_count);
+        launch_gl_exl3_batch<M>(stream, b);
     }
 
     template <int M>
@@ -535,8 +579,7 @@ struct GlimmerRunner {
         }
         // Final norm: standard RMSNorm (w, NO +1!), eps=1e-5 -> lm_head -> output_multiplier + tanh softcap -> argmax
         step_residual<M, 1>(prev, prev_norm, -1, final_norm, false, {&lm_head});
-        launch_gl_exl3_mma<M>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
-        gl_logit_softcap_kernel<<<dim3((kVocab + 255) / 256, M), 256, 0, stream>>>(d_logits_m, lm_head_n);
+        launch_gl_exl3_mma<M, false, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
         gl_argmax_stage1_kernel<<<dim3(kSampleTiles, M), 256, 0, stream>>>(d_logits_m, lm_head_n, d_am_v, d_am_i);
         gl_argmax_stage2_kernel<<<M, 256, 0, stream>>>(d_am_v, d_am_i, d_pred_id);
         gl_add_pos_const_kernel<<<1, 1, 0, stream>>>(d_pos, M);
@@ -717,13 +760,12 @@ struct GlimmerRunner {
                         reinterpret_cast<int8_t*>(d_xrot_h), d_xs_wide);
     }
     void record_df_head() {
-        launch_gl_exl3_mma<kDfSlots, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n, d_xs_wide);
+        launch_gl_exl3_mma<kDfSlots, true, false>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n, d_xs_wide);
     }
     void record_df_select() {
-        gl_topk_tile_kernel<<<dim3(kSampleTiles, kDfSlots), 256, 0, stream>>>(d_logits_m, lm_head_n, kDfTop, d_tk_tile_v, d_tk_tile_i);
-        gl_topk_merge_kernel<<<kDfSlots, 256, 0, stream>>>(d_tk_tile_v, d_tk_tile_i, kDfTop, d_tk_v, d_tk_i);
-        df.record_tree(stream, d_tk_i, d_tk_v, d_df_toks, d_tree);
-        gl_pack_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, df.prob, d_tree, d_draft);
+        gl_topk_tile_kernel<<<dim3(kSampleTiles, kDfSlots), 256, 0, stream>>>(d_logits_m, lm_head_n, d_tk_tile_v, d_tk_tile_i);
+        gl_topk_merge_kernel<<<kDfSlots, 256, 0, stream>>>(d_tk_tile_v, d_tk_tile_i, d_tk_v, d_tk_i);
+        df.record_tree(stream, d_tk_i, d_tk_v, d_df_toks, d_tree, d_draft);
     }
 
     // Verify passes read consecutive tokens unless a draft wrote a tree after this
@@ -740,42 +782,6 @@ struct GlimmerRunner {
         cudaGraphLaunch(ex_df_ctx[ci], stream);
     }
 
-    // Time draft, context injection and the verify widths once at startup (~0.2 s). M = 2 / 4 are never
-    // faster than M = 8 (both are weight-bandwidth bound), so they share its cost and only run at the end of a generation.
-    void measure_round_costs() {
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0); cudaEventCreate(&e1);
-        set_linear_tree();
-        const int at = std::min(512, max_seq / 2);
-        GlPath four; four.n = 4;
-        for (int k = 0; k < 4; ++k) four.node[k] = (uint8_t)k;
-        auto best_ms = [&](cudaGraphExec_t ex, int iters) {
-            float best = 1e9f;
-            for (int i = 0; i < iters; ++i) {
-                // Mid-sized context, so attention (which M > 8 runs twice) is part of the cost
-                commit_round(at, four);
-                cudaEventRecord(e0, stream);
-                cudaGraphLaunch(ex, stream);
-                cudaEventRecord(e1, stream);
-                cudaEventSynchronize(e1);
-                float ms = 0.0f;
-                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0f) best = std::min(best, ms);
-            }
-            return best;
-        };
-        best_ms(ex_ver[2].ex[kNear], 1); // clocks up, first-touch
-        const float d = best_ms(ex_df_draft, 4), c = best_ms(ex_df_ctx[0], 4);
-        const float v8 = best_ms(ex_ver[2].ex[kNear], 2), v12 = best_ms(ex_ver[3].ex[kNear], 2), v16 = best_ms(ex_ver[4].ex[kNear], 2);
-        if (std::max({d, c, v8, v12, v16}) < 1e8f) { // else keep the calibrated defaults
-            t_fixed = d + c + 0.1f; // + host turnaround
-            t_ver[0] = t_ver[1] = t_ver[2] = v8; t_ver[3] = v12; t_ver[4] = v16;
-        }
-        cudaEventDestroy(e0); cudaEventDestroy(e1);
-        reset();
-        std::fprintf(stderr, "[glimmer-df2] round cost (ms): draft+ctx=%.2f | verify M=8: %.2f, M=12: %.2f, M=16: %.2f | beta=%.2f width=%s tree=%d\n",
-                     t_fixed, t_ver[2], t_ver[3], t_ver[4], df_beta, fixed_df_width > 0 ? std::to_string(fixed_df_width).c_str() : "auto", (int)!df.linear);
-    }
-
     void capture_graphs() {
         auto define = [&](Pass& p, std::function<void()> record) {
             p.record = std::move(record);
@@ -784,10 +790,8 @@ struct GlimmerRunner {
         define(ex_step1, [this]() { record_forward_m<1, true, false>(); });
         if (use_df) {
             define(ex_ver[0], [this]() { record_forward_m<2,  true, true>(); });
-            define(ex_ver[1], [this]() { record_forward_m<4,  true, true>(); });
-            define(ex_ver[2], [this]() { record_forward_m<8,  true, true>(); });
-            define(ex_ver[3], [this]() { record_forward_m<12, true, true>(); });
-            define(ex_ver[4], [this]() { record_forward_m<16, true, true>(); });
+            define(ex_ver[1], [this]() { record_forward_m<8,  true, true>(); });
+            define(ex_ver[2], [this]() { record_forward_m<16, true, true>(); });
 
             ex_df_draft = capture([this]() { record_df_block(); record_df_head(); record_df_select(); });
             ex_df_ctx[0] = capture([&]() { df.record_context<4>(stream, d_taps_m, d_df_pos, d_df_valid, d_row_map); });
@@ -803,7 +807,7 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     void reset() {
         pos = 0;
-        draft_queued = false;
+        round_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
         set_linear_tree();
         kv.clear(stream);
@@ -848,7 +852,7 @@ struct GlimmerRunner {
 
         cudaStreamSynchronize(stream); // copy_full writes mapped host memory directly
         pos = best->pos;
-        draft_queued = false;
+        round_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
 
         const size_t swa_n = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
@@ -923,145 +927,259 @@ struct GlimmerRunner {
         return h_pred_id[1];
     }
 
-    // Native GPU top-K candidate fetch (K <= 64) -> h_tk_v[rows, 64], h_tk_i[rows, 64]
-    void fetch_topk_candidates(const float* logits, int rows, int top_k) {
-        const int k = (top_k > 0 && top_k <= kTopKMax) ? top_k : kTopKMax;
-        gl_topk_tile_kernel<<<dim3(kSampleTiles, rows), 256, 0, stream>>>(logits, lm_head_n, k, d_tk_tile_v, d_tk_tile_i);
-        gl_topk_merge_kernel<<<rows, 256, 0, stream>>>(d_tk_tile_v, d_tk_tile_i, k, d_tk_v, d_tk_i);
-        cudaMemcpyAsync(h_tk_v, d_tk_v, (size_t)rows * kTopKMax * sizeof(float),   cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(h_tk_i, d_tk_i, (size_t)rows * kTopKMax * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    // After a pass over `rows` rows: penalties, then queue the readback of what decides the next tokens: sampling candidates
+    // (h_cand) or greedy tokens (h_pred_id). Never blocks.
+    void queue_choice(int rows, const GlGenParams& g) {
+        if (g.penalties()) {
+            gl_penalize_kernel<<<dim3((kVocab + 255) / 256, rows), 256, 0, stream>>>(
+                d_logits_m, d_last, d_toks, d_tree, g.rep_pen, g.pres_pen, lm_head_n);
+        }
+        if (g.stochastic()) {
+            gl_cand_hist_kernel<<<dim3(kSampleTiles, rows), 256, 0, stream>>>(d_logits_m, lm_head_n, d_hist);
+            gl_cand_cut_kernel<<<rows, 256, 0, stream>>>(d_hist, d_cand);
+            gl_cand_emit_kernel<<<dim3(kSampleTiles, rows), 256, 0, stream>>>(d_logits_m, lm_head_n, 1.0f / g.temp, d_cand);
+            cudaMemcpyAsync(h_cand, d_cand, (size_t)rows * sizeof(GlCand), cudaMemcpyDeviceToHost, stream);
+            return;
+        }
+        if (g.penalties()) {
+            gl_argmax_stage1_kernel<<<dim3(kSampleTiles, rows), 256, 0, stream>>>(d_logits_m, lm_head_n, d_am_v, d_am_i);
+            gl_argmax_stage2_kernel<<<rows, 256, 0, stream>>>(d_am_v, d_am_i, d_pred_id);
+        }
+        cudaMemcpyAsync(h_pred_id, d_pred_id, (size_t)rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    }
+
+    // How many of the sorted weights w[0, n) belong to the nucleus of a distribution with mass z; -1: more than n
+    static int nucleus(const std::vector<double>& w, int n, double z, float top_p) {
+        if (!(top_p > 0.0f && top_p < 1.0f)) return -1;
+        const double need = (double)top_p * z;
+        double cum = 0.0;
+        for (int i = 0; i < n; ++i) if ((cum += w[i]) >= need) return i + 1;
+        return -1;
+    }
+
+    // Distribution of `row`, whose candidates are in h_cand. With `list_all` every token of it is listed (rest = 0).
+    void target_distribution(int row, const GlGenParams& g, bool list_all, GlTarget& t) {
+        const float temp = g.temp, top_p = g.top_p;
+        const int   top_k = g.top_k;
+        const GlCand& c = h_cand[row];
+        const bool all_k = top_k <= 0 || top_k >= kVocab;
+        const bool use_p = top_p > 0.0f && top_p < 1.0f;
+        order.resize(c.n);
+        for (int i = 0; i < c.n; ++i) order[i] = {c.v[i], c.id[i]};
+        std::sort(order.begin(), order.end(), by_logit);
+        int keep = -1;
+        t.rest = 0.0;
+        if (c.n > 0) {
+            double listed = 0.0, tail = 0.0;
+            weigh(order.size(), temp, t);
+            for (double w : t.p) listed += w;
+            for (float x : c.tail) tail += x;
+            tail *= std::exp(((double)c.ref - order[0].first) / temp);
+            if (!all_k && top_k <= c.n) {
+                double z = 0.0;
+                for (int i = 0; i < top_k; ++i) z += t.p[i];
+                keep = nucleus(t.p, top_k, z, top_p);
+                if (keep < 0) keep = top_k;
+            } else if (use_p) {
+                // top_k > n: its mass lies between `listed` and listed + tail. Equal cuts for both bounds are the exact cut.
+                keep = nucleus(t.p, c.n, listed + tail, top_p);
+                if (!all_k && keep != nucleus(t.p, c.n, listed, top_p)) keep = -1;
+            } else if (all_k && !list_all) {
+                keep = c.n;
+                t.rest = tail;
+            }
+        }
+        if (keep < 0) { // sort as much of the whole row as it takes
+            load_row(row);
+            order.resize(kVocab);
+            for (int v = 0; v < kVocab; ++v) order[v] = {h_row[v], v};
+            const int limit = all_k ? kVocab : top_k;
+            if (limit < kVocab) std::nth_element(order.begin(), order.begin() + limit, order.end(), by_logit);
+            order.resize(limit);
+            keep = limit;
+            if (use_p) {
+                std::sort(order.begin(), order.end(), by_logit);
+                weigh(limit, temp, t);
+                double z = 0.0;
+                for (double w : t.p) z += w;
+                const int k = nucleus(t.p, limit, z, top_p);
+                if (k > 0) keep = k;
+            } else {
+                std::iter_swap(order.begin(), std::min_element(order.begin(), order.end(), by_logit));
+                weigh(limit, temp, t);
+            }
+        }
+        t.p.resize(keep);
+        t.id.resize(keep);
+        t.mass = t.rest;
+        for (int i = 0; i < keep; ++i) { t.id[i] = order[i].second; t.mass += t.p[i]; }
+    }
+    std::vector<std::pair<float, int32_t>> order; // {logit, token}; [0] is the best one
+    static bool by_logit(const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    }
+    void weigh(size_t n, float temp, GlTarget& t) const {
+        t.p.resize(n);
+        for (size_t i = 0; i < n; ++i) t.p[i] = std::exp(((double)order[i].first - order[0].first) / temp);
+    }
+    void load_row(int row) {
+        cudaMemcpyAsync(h_row, d_logits_m + (size_t)row * lm_head_n, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
     }
 
-    int32_t sample_from_candidates(int row, float temp, float top_p, int top_k) {
-        const int k = (top_k > 0 && top_k <= kTopKMax) ? top_k : kTopKMax;
-        const float*   vs = h_tk_v + row * kTopKMax;
-        const int32_t* is = h_tk_i + row * kTopKMax;
-        if (temp <= 1e-4f || k == 1) return is[0];
-        float probs[kTopKMax];
-        float mx = vs[0];
-        float sum = 0.0f;
-        for (int i = 0; i < k; ++i) {
-            probs[i] = std::exp((vs[i] - mx) / temp);
-            sum += probs[i];
-        }
-        float inv = 1.0f / (sum + 1e-12f);
-        for (int i = 0; i < k; ++i) probs[i] *= inv;
-        int keep = k;
-        if (top_p > 0.0f && top_p < 1.0f) {
-            float cum = 0.0f;
-            for (int i = 0; i < k; ++i) {
-                cum += probs[i];
-                if (cum >= top_p) { keep = i + 1; break; }
-            }
-        }
-        float keep_sum = 0.0f;
-        for (int i = 0; i < keep; ++i) keep_sum += probs[i];
-        std::uniform_real_distribution<float> U(0.0f, keep_sum);
-        float r = U(rng);
-        float acc = 0.0f;
-        for (int i = 0; i < keep; ++i) {
-            acc += probs[i];
-            if (r <= acc) return is[i];
-        }
-        return is[keep - 1];
+    double uniform() { // [0, 1), 53 bits
+        const uint32_t a = rng() >> 5, b = rng() >> 6;
+        return (a * 67108864.0 + b) * (1.0 / 9007199254740992.0);
     }
 
-    // Queue the draft for anchor `tok0` at `p0` plus its readback. Never blocks.
-    void queue_draft(int32_t tok0, int p0) {
-        gl_begin_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, tok0, d_df_pos, p0, df.d_beta, df_beta);
+    int32_t sample(int row, float temp, GlTarget& t) {
+        double r = uniform() * t.mass;
+        int last = 0;
+        for (int i = 0; i < (int)t.p.size(); ++i) {
+            if (t.p[i] <= 0.0) continue;
+            if (r < t.p[i]) return t.id[i];
+            r -= t.p[i];
+            last = i;
+        }
+        if (t.rest <= 0.0) return t.id[last]; // rounding
+        load_row(row);
+        const double top = h_cand[row].ref;
+        for (int32_t v : t.id) h_row[v] = -1e30f;
+        double z = 0.0;
+        for (int v = 0; v < kVocab; ++v) z += std::exp((h_row[v] - top) / temp);
+        r = uniform() * z;
+        int32_t pick = t.id[last];
+        for (int v = 0; v < kVocab; ++v) {
+            const double w = std::exp((h_row[v] - top) / temp);
+            if (w <= 0.0) continue;
+            pick = v;
+            if (r < w) break;
+            r -= w;
+        }
+        return pick;
+    }
+    // Next token after an M = 1 pass
+    int32_t choose_next(const GlGenParams& g) {
+        queue_choice(1, g);
+        cudaStreamSynchronize(stream);
+        if (!g.stochastic()) return h_pred_id[0];
+        target_distribution(0, g, false, target);
+        return sample(0, g.temp, target);
+    }
+    GlTarget target;
+
+    // Queue a whole round for anchor `tok0` at `p0`: draft a tree of 16 nodes, verify it, read both back. Never blocks. The
+    // width is fixed beforehand, so the GPU goes from draft to verification without the host. (It also has to be: a width that
+    // depends on the tokens of a sampled tree would change their distribution.)
+    void queue_round(int32_t tok0, int p0, const GlGenParams& g) {
+        GlDraftCtl ctl{df_beta, 0.0f, 0};
+        if (g.stochastic()) { ctl.q_beta = df_q_beta; ctl.seed = (uint64_t)rng() << 32; ctl.seed |= rng(); }
+        gl_begin_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, tok0, d_df_pos, p0, df.d_ctl, ctl);
         cudaGraphLaunch(ex_df_draft, stream);
         cudaMemcpyAsync(h_draft, d_draft, sizeof(GlDraft), cudaMemcpyDeviceToHost, stream);
+        const int wi = width_index(), W = kVerWidths[wi];
+        cudaMemcpyAsync(d_toks, d_df_toks, (size_t)W * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+        launch_pass(ex_ver[wi], p0, W);
+        queue_choice(W, g);
         cudaStreamQuery(stream); // WDDM: submit the batch now instead of at the next synchronize
-        draft_queued = true; queued_tok = tok0; queued_pos = p0;
+        round_queued = true; queued_tok = tok0; queued_pos = p0;
+    }
+    int width_index() const {
+        int wi = 0;
+        while (wi < kNumVer - 1 && kVerWidths[wi] < df_width) ++wi;
+        return wi;
     }
 
-    // Verification width (index into kVerWidths) that maximizes expected accepted tokens per millisecond. The first W nodes
-    // are the best W-node tree, and a node is accepted with probability prob[m] (cumulative along its path), so
-    //   rate(W) = sum_{m < W} prob[m]^exp(-df_bias) / (t_draft + t_ctx + t_ver[W])
-    int pick_width(int max_rem) {
-        auto fits = [&](int wi) { return kVerWidths[wi] <= max_rem && pos + kVerWidths[wi] < max_seq - 1; };
-        int best = 0;
-        if (fixed_df_width > 0) {
-            while (best < kNumVer - 1 && kVerWidths[best] < fixed_df_width) ++best;
-            while (best > 0 && !fits(best)) --best;
-            return best;
+    // Where the walk through the tree goes from node `cur` when the target is sampled: a child (its index) or -1, and the token.
+    // Multi-round rejection sampling: the children were drawn from q one after another without replacement. Child x is accepted
+    // with probability min(1, p(x) / q(x)); a rejection leaves the residual max(0, p - q) for the next child and in the end for
+    // the bonus token. The result is distributed exactly like a sample from p, whatever q is.
+    int sample_child(int cur, int W, const GlGenParams& g, int32_t& tok) {
+        const GlDraft& dr = *h_draft;
+        const int d = dr.tree.depth[cur];
+        auto next_child = [&](int m) {
+            for (++m; m < W; ++m) if (dr.tree.depth[m] == d + 1 && dr.tree.anc[m][d] == cur) return m;
+            return -1;
+        };
+        GlTarget& t = target;
+        target_distribution(cur, g, false, t);
+        int m = next_child(cur);
+        if (m >= 0) {
+            double q[kDfTop];
+            int    at[kDfTop];
+            auto locate = [&]() { // candidates within t; false: one of them may be among the tokens that are not listed
+                std::fill(at, at + kDfTop, -1);
+                int found = 0;
+                for (int i = 0; i < (int)t.id.size() && found < kDfTop; ++i)
+                    for (int k = 0; k < kDfTop; ++k) if (t.id[i] == dr.cand[d][k]) { at[k] = i; ++found; }
+                return found == kDfTop || t.rest <= 0.0;
+            };
+            if (!locate()) { target_distribution(cur, g, true, t); locate(); }
+            for (int k = 0; k < kDfTop; ++k) q[k] = dr.q[cur][k];
+            for (; m >= 0; m = next_child(m)) {
+                double z = 0.0;
+                for (double w : q) z += w;
+                const int    x  = dr.pick[m];
+                const double px = at[x] >= 0 ? t.p[at[x]] : 0.0;
+                if (uniform() * t.mass * q[x] < px * z) { tok = dr.toks[m]; return m; }
+                for (int k = 0; k < kDfTop; ++k) if (at[k] >= 0) t.p[at[k]] = std::max(0.0, t.p[at[k]] - t.mass * q[k] / z);
+                double mass = t.rest;
+                for (double w : t.p) mass += w;
+                if (mass <= 0.0) { tok = dr.toks[m]; return m; } // p = q up to rounding
+                t.mass = mass;
+                q[x] = 0.0;
+            }
         }
-        const float gamma = std::exp(-df_bias);
-        float best_rate = 0.0f, expect = 0.0f;
-        int m = 0;
-        for (int wi = 0; wi < kNumVer && (wi == 0 || fits(wi)); ++wi) {
-            for (; m < kVerWidths[wi]; ++m) expect += std::pow(std::min(1.0f, std::max(1e-6f, h_draft->prob[m])), gamma);
-            const float rate = expect / (t_fixed + t_ver[wi]);
-            if (rate > best_rate) { best_rate = rate; best = wi; df_expect = expect; }
-        }
-        return best;
+        tok = sample(cur, g.temp, t);
+        return -1;
     }
 
     // One DFlash-2 speculative round:
-    //   1. Draft a tree of 16 nodes behind anchor `tok0` at `pos` (normally already queued by the previous round)
-    //   2. Pick the verification width with the best expected throughput
-    //   3. Verify the first W nodes in 1 CUDA-graphed 52-layer forward pass
-    //   4. Walk down the tree with the target's own tokens (greedy or sampled: the output distribution is exactly that of
-    //      M = 1 decoding), move the K/V of the path together, then queue context injection and the next draft
-    int spec_round_df(
-        int32_t tok0, float temp, float top_p, int top_k, float rep_pen, float pres_pen,
-        int step0, int max_rem, int32_t* out_acc, int32_t& out_bonus) {
+    //   1. Wait for the round of anchor `tok0` at `pos` (normally queued at the end of the previous one, see queue_round)
+    //   2. Walk down the tree, along the target's own tokens (greedy) or by rejection sampling: the output (distribution) is
+    //      exactly that of M = 1 decoding
+    //   3. Move the K/V of the path together, queue context injection and the next round
+    // Returns the number of tokens in out_acc (at most max_rem), out_acc[0] = tok0; out_bonus is the token after them.
+    int spec_round_df(int32_t tok0, const GlGenParams& g, int step0, int max_rem, int32_t* out_acc, int32_t& out_bonus) {
         const int p0 = pos;
-        if (!draft_queued || queued_tok != tok0 || queued_pos != p0) queue_draft(tok0, p0);
+        if (!round_queued || queued_tok != tok0 || queued_pos != p0) queue_round(tok0, p0, g);
         cudaStreamSynchronize(stream);
-        draft_queued = false;
+        round_queued = false;
 
-        const int wi = pick_width(max_rem);
-        const int W = kVerWidths[wi];
-
-        // Launch 52-layer verification graph for W tokens
-        cudaMemcpyAsync(d_toks, d_df_toks, (size_t)W * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
-        launch_pass(ex_ver[wi], p0, W);
-
-        const bool penalties  = (rep_pen != 1.0f || pres_pen != 0.0f);
-        const bool stochastic = (temp > 1e-4f && top_k != 1);
-        if (penalties) {
-            gl_penalize_kernel<<<dim3((kVocab + 255) / 256, W), 256, 0, stream>>>(
-                d_logits_m, d_last, d_toks, d_tree, rep_pen, pres_pen, lm_head_n);
-        }
-
-        if (stochastic || penalties) {
-            fetch_topk_candidates(d_logits_m, W, stochastic ? top_k : 1);
-        } else {
-            cudaMemcpyAsync(h_pred_id, d_pred_id, (size_t)W * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-        }
-
-        // out_acc[0] = tok0 (already verified); follow the child that carries the target's token as long as there is one
+        const int W = kVerWidths[width_index()];
         const GlDraft& dr = *h_draft;
         GlPath path;
-        bool   moved = false;
-        for (int cur = 0; cur >= 0;) {
+        bool   moved = false, stop = false;
+        for (int cur = 0; cur >= 0 && path.n < max_rem;) {
             const int k = path.n++;
             path.node[k] = (uint8_t)cur;
             out_acc[k]   = dr.toks[cur];
             moved |= cur != k;
-            out_bonus = (stochastic || penalties) ? sample_from_candidates(cur, temp, top_p, stochastic ? top_k : 1) : h_pred_id[cur];
+            stop  |= is_stop(dr.toks[cur]);
             int next = -1;
-            for (int m = cur + 1; m < W && next < 0; ++m)
-                if (dr.tree.depth[m] == k + 1 && dr.tree.anc[m][k] == cur && dr.toks[m] == out_bonus) next = m;
+            if (g.stochastic()) {
+                next = sample_child(cur, W, g, out_bonus);
+            } else {
+                out_bonus = h_pred_id[cur];
+                for (int m = cur + 1; m < W && next < 0; ++m)
+                    if (dr.tree.depth[m] == k + 1 && dr.tree.anc[m][k] == cur && dr.toks[m] == out_bonus) next = m;
+            }
             cur = next;
         }
         const int n_acc = path.n;
-
-        if (fixed_df_width <= 0) df_bias = std::min(1.2f, std::max(-1.2f, df_bias + 0.05f * ((float)n_acc - df_expect)));
 
         // Slots p0 + n_acc .. p0 + W - 1 are simply overwritten by the next pass
         pos = p0 + n_acc;
         if (moved) gl_kv_compact_kernel<<<kLayers, 128, 0, stream>>>(GlCompact{kv.d_swa_k, kv.d_swa_v, kv.full(0), kv.full(1)}, path, p0);
         commit_round(p0, path);
         launch_df_ctx(n_acc);
-        if (penalties) gl_commit_history_kernel<<<1, 1, 0, stream>>>(d_last, d_toks, step0, path);
+        if (g.penalties()) gl_commit_history_kernel<<<1, 1, 0, stream>>>(d_last, d_toks, step0, path);
         // The next anchor is known: keep the GPU busy while the host streams this round's tokens.
-        if (max_rem - n_acc > 1 && out_bonus != kEosToken0 && out_bonus != kEosToken1) queue_draft(out_bonus, pos);
+        if (max_rem - n_acc > 1 && !stop && !is_stop(out_bonus) && round_fits()) queue_round(out_bonus, pos, g);
         return n_acc;
     }
+    static bool is_stop(int32_t t) { return t == kEosToken0 || t == kEosToken1; }
+    bool round_fits() const { return pos < max_seq - kMaxVer - 1; }
 
     void profile_once() {
         reset();
@@ -1107,8 +1225,7 @@ struct GlimmerRunner {
         const double t_swi  = bench_ms([&]() { step_swiglu<M>(ls); }, 40) * 52.0;
         const double t_mdn  = bench_ms([&]() { step_sub<M>(ls.mlp_down, kI); }, 20) * 52.0;
         const double t_lm   = bench_ms([&]() {
-            launch_gl_exl3_mma<M>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
-            gl_logit_softcap_kernel<<<dim3((kVocab + 255) / 256, M), 256, 0, stream>>>(d_logits_m, lm_head_n);
+            launch_gl_exl3_mma<M, false, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
         }, 15);
         std::printf("KPROF M=%d (ms x52L): res_attn=%.2f res_mlp=%.2f qkvg=%.2f prep=%.2f swa=%.2f full=%.2f gate_rot=%.2f o=%.2f mlp_gu=%.2f swiglu=%.2f mlp_dn=%.2f lm=%.2f | sum=%.2f\n",
                     M, t_resa, t_resm, t_qkvg, t_prep, t_swa, t_full, t_grot, t_o, t_mgu, t_swi, t_mdn, t_lm,
@@ -1146,8 +1263,8 @@ struct GlimmerRunner {
             std::printf("KPROF ctx=%d: wide%d=%.2f ms (%.0f tok/s)", ctx, kWideM, w, 1000.0 * kWideM / w);
             if (use_df) {
                 const double wt = bench_ms([&]() { at(ctx); launch_pass(ex_wide_tap, ctx, kWideM); }, 3);
-                const double v8 = bench_ms([&]() { at(ctx); launch_pass(ex_ver[2], ctx, 8); }, 3);
-                const double v16 = bench_ms([&]() { at(ctx); launch_pass(ex_ver[4], ctx, 16); }, 3);
+                const double v8 = bench_ms([&]() { at(ctx); launch_pass(ex_ver[1], ctx, 8); }, 3);
+                const double v16 = bench_ms([&]() { at(ctx); launch_pass(ex_ver[2], ctx, 16); }, 3);
                 std::printf(" | wide+taps=%.2f ms | M8=%.2f ms M16=%.2f ms", wt, v8, v16);
             }
             std::printf(" | M1=%.2f ms\n", g);
@@ -1155,7 +1272,7 @@ struct GlimmerRunner {
         std::fflush(stdout);
     }
 
-    // Detailed CUDA-event per-component microsecond profiler (M=1, M=4, M=8, M=16 + DFlash-2)
+    // Detailed CUDA-event per-component microsecond profiler (M=1, M=8, M=16 + DFlash-2)
     void profile_kernels() {
         reset();
         // Warm KV to 256 tokens so attention has realistic sequence length
@@ -1183,7 +1300,7 @@ struct GlimmerRunner {
             cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
         };
 
-        // 1. Full graph timings for M=1 and M=2,4,8,16
+        // 1. Full graph timings for M=1 and M=2,8,16
         double g1 = bench_ms([&]() { restore_p(); launch_pass(ex_step1, pos, 1); }, 20);
         std::printf("KPROF graph_M1=%.3f ms (%.2f tok/s)\n", g1, 1000.0 / g1);
         if (use_df) {
@@ -1210,7 +1327,6 @@ struct GlimmerRunner {
         profile_breakdown_m<1>(e0, e1, p_save);
         profile_breakdown_m<8>(e0, e1, p_save);
         if (use_df) {
-            profile_breakdown_m<12>(e0, e1, p_save);
             profile_breakdown_m<16>(e0, e1, p_save);
         }
         if (use_df) {
@@ -1226,10 +1342,6 @@ struct GlimmerRunner {
 };
 
 } // namespace ember::glimmer
-
-static inline bool is_glimmer_stop(int32_t t) {
-    return t == ember::glimmer::kEosToken0 || t == ember::glimmer::kEosToken1;
-}
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -1264,9 +1376,14 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // DFSET <width|0=auto> [beta]: retune verification width selection without reloading the model
+        // DFSET <width: 2|8|16, 0 = default> [beta] [q_beta]: retune speculation without reloading the model
         if (cmd == "DFSET") {
-            iss >> runner.fixed_df_width >> runner.df_beta;
+            float beta = 0.0f, q_beta = 0.0f;
+            runner.df_width = 0;
+            iss >> runner.df_width;
+            if (runner.df_width <= 0) runner.df_width = ember::glimmer::kMaxVer;
+            if (iss >> beta && beta > 0.0f) runner.df_beta = beta;
+            if (iss >> q_beta && q_beta > 0.0f) runner.df_q_beta = q_beta;
             continue;
         }
 
@@ -1302,7 +1419,10 @@ int main(int argc, char** argv) {
             runner.reset();
 
             double kl_sum = 0.0, nll_sum = 0.0;
-            long n = 0, top1 = 0;
+            // top_p = 0.95, temp = 1 total variation distance; argmax flips where the teacher leads by more than 0.25 nats
+            double tv_sum = 0.0;
+            long n = 0, top1 = 0, conf_n = 0, conf_flips = 0;
+            std::vector<float> kls;
             std::vector<int> idx(ember::glimmer::kVocab);
 
             for (size_t p = 0; p + 1 < seq.size(); ++p) {
@@ -1350,26 +1470,37 @@ int main(int argc, char** argv) {
                     const double qt = std::max(1e-12, 1.0 - qs);
                     kl += pt * std::log(pt / qt);
                     kl_sum += kl;
+                    kls.push_back((float)kl);
                     top1 += (am == ids[0]);
+                    if (lp[0] - lp[1] > 0.25f) { ++conf_n; conf_flips += (am != ids[0]); }
+                    tv_sum += ember::glimmer::top_p_tv(h_logits, lse, ids, lp, 32, 0.95);
                 }
                 ++n;
             }
             if (f_out) std::fflush(f_out);
-            std::printf("SCORED %ld %.9f %ld %.9f\n", n, kl_sum, top1, nll_sum);
+            if (f_ref) {
+                // Per-token KLs go first, on their own line, for the median over all sequences (kl_eval.py)
+                std::printf("SCOREKL");
+                for (float k : kls) std::printf(" %.6g", k);
+                double med = 0.0;
+                if (!kls.empty()) {
+                    std::sort(kls.begin(), kls.end());
+                    med = 0.5 * ((double)kls[(kls.size() - 1) / 2] + kls[kls.size() / 2]);
+                }
+                std::printf("\nSCORED %ld %.9f %ld %.9f %.9f %ld %ld %.9f\n", n, kl_sum, top1, nll_sum, tv_sum, conf_n, conf_flips, med);
+            } else {
+                std::printf("SCORED %ld %.9f %ld %.9f\n", n, kl_sum, top1, nll_sum);
+            }
             std::fflush(stdout);
             continue;
         }
 
         if (cmd == "GEN" || cmd == "GENS" || cmd == "GENX") {
-            int   max_new  = 256;
-            float temp     = 0.0f;
-            float top_p    = 0.95f;
-            int   top_k    = 64;
-            float rep_pen  = 1.0f;
-            float pres_pen = 0.0f;
+            int max_new = 256;
+            ember::glimmer::GlGenParams g;
             iss >> max_new;
-            if (cmd == "GENS") iss >> temp >> top_p;
-            else if (cmd == "GENX") iss >> temp >> top_p >> top_k >> rep_pen >> pres_pen;
+            if (cmd == "GENS") iss >> g.temp >> g.top_p;
+            else if (cmd == "GENX") iss >> g.temp >> g.top_p >> g.top_k >> g.rep_pen >> g.pres_pen;
 
             std::vector<int32_t> prompt;
             int32_t id;
@@ -1385,15 +1516,10 @@ int main(int argc, char** argv) {
 
             int32_t next_tok = runner.prefill_prompt_exact(prompt, pi);
 
-            const bool penalties  = (rep_pen != 1.0f || pres_pen != 0.0f);
-            const bool stochastic = (temp > 1e-4f && top_k != 1);
-            if (penalties) {
+            if (g.penalties()) {
                 cudaMemsetAsync(runner.d_last, 0xff, (size_t)ember::glimmer::kVocab * sizeof(int), runner.stream);
             }
-            if (stochastic) {
-                runner.fetch_topk_candidates(runner.d_logits_m, 1, top_k);
-                next_tok = runner.sample_from_candidates(0, temp, top_p, top_k);
-            }
+            if (g.stochastic()) next_tok = runner.choose_next(g); // penalties have nothing to act on yet
 
             std::vector<int32_t> executed = prompt;
             std::vector<int32_t> gen_toks;
@@ -1422,23 +1548,20 @@ int main(int argc, char** argv) {
             int n_gen = 0, n_rounds = 0, sum_acc = 0;
 
             if (runner.use_df) {
-                runner.df_bias = 0.0f;
                 while (n_gen < max_new) {
-                    if (is_glimmer_stop(next_tok)) break;
+                    if (runner.is_stop(next_tok)) break;
                     if (n_gen == 0) {
                         std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
                     }
-                    if (n_gen + 1 >= max_new || runner.pos >= runner.max_seq - ember::glimmer::kDfB - 1) {
+                    if (n_gen + 1 >= max_new || !runner.round_fits()) {
                         if (n_gen != 0) { std::printf("T %d\n", next_tok); std::fflush(stdout); }
                         ++n_gen;
                         break;
                     }
                     int32_t acc[ember::glimmer::kMaxVer];
                     int32_t bonus_tok = 0;
-                    int n_acc = runner.spec_round_df(
-                        next_tok, temp, top_p, top_k, rep_pen, pres_pen,
-                        n_gen, max_new - n_gen, acc, bonus_tok);
+                    int n_acc = runner.spec_round_df(next_tok, g, n_gen, max_new - n_gen, acc, bonus_tok);
                     for (int k = 0; k < n_acc; ++k) executed.push_back(acc[k]);
                     ++n_rounds;
                     sum_acc += n_acc;
@@ -1446,7 +1569,7 @@ int main(int argc, char** argv) {
                     bool hit_eos = false;
                     for (int k = 0; k < n_acc && n_gen < max_new; ++k) {
                         const int32_t t = acc[k];
-                        if (is_glimmer_stop(t)) { hit_eos = true; break; }
+                        if (runner.is_stop(t)) { hit_eos = true; break; }
                         if (n_gen != 0) std::printf("T %d\n", t);
                         gen_toks.push_back(t);
                         ++n_gen;
@@ -1461,7 +1584,7 @@ int main(int argc, char** argv) {
                 }
             } else {
                 for (int step = 0; step < max_new; ++step) {
-                    if (is_glimmer_stop(next_tok)) break;
+                    if (runner.is_stop(next_tok)) break;
                     std::printf("T %d\n", next_tok);
                     std::fflush(stdout);
                     gen_toks.push_back(next_tok);
@@ -1470,18 +1593,13 @@ int main(int argc, char** argv) {
                     executed.push_back(next_tok);
                     const int32_t prev = next_tok;
                     next_tok = runner.step_token(prev);
-                    if (penalties) {
+                    if (g.penalties()) { // the token just read counts as history for its own logits
                         using namespace ember::glimmer;
                         cudaMemcpyAsync(runner.d_toks, &prev, sizeof(int32_t), cudaMemcpyHostToDevice, runner.stream);
-                        gl_penalize_kernel<<<dim3((kVocab + 255) / 256, 1), 256, 0, runner.stream>>>(
-                            runner.d_logits_m, runner.d_last, runner.d_toks, runner.d_tree, rep_pen, pres_pen, runner.lm_head_n);
                         GlPath one; one.n = 1;
                         gl_commit_history_kernel<<<1, 1, 0, runner.stream>>>(runner.d_last, runner.d_toks, n_gen - 1, one);
                     }
-                    if (penalties || stochastic) {
-                        runner.fetch_topk_candidates(runner.d_logits_m, 1, stochastic ? top_k : 1);
-                        next_tok = runner.sample_from_candidates(0, temp, top_p, stochastic ? top_k : 1);
-                    }
+                    if (g.penalties() || g.stochastic()) next_tok = runner.choose_next(g);
                     if ((n_gen & 31) == 0 && has_deathloop() > 0) {
                         std::fprintf(stderr, "[LOOP-GUARD] broke repetition cycle at n_gen=%d\n", n_gen);
                         break;

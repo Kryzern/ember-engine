@@ -9,7 +9,9 @@ if not defined EMBER_GLIMMER_MODEL (
     )
 )
 if not defined EMBER_DFLASH2 (
-    if exist "F:\ember\models\asst-honk-3.0\model.safetensors" (
+    if exist "F:\ember\models\asst-honk-2.8\model.safetensors" (
+        set "EMBER_DFLASH2=F:\ember\models\asst-honk-2.8\model.safetensors"
+    ) else if exist "F:\ember\models\asst-honk-3.0\model.safetensors" (
         set "EMBER_DFLASH2=F:\ember\models\asst-honk-3.0\model.safetensors"
     ) else if exist "E:\ember-models\glimmer_rungs\asst-honk-3.0\model.safetensors" (
         set "EMBER_DFLASH2=E:\ember-models\glimmer_rungs\asst-honk-3.0\model.safetensors"

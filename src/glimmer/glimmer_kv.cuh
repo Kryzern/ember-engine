@@ -55,7 +55,7 @@ struct GlimmerHybridKv {
     void* d_stage   = nullptr;       // one layer of the host part
     static constexpr size_t kQWords = kKvHeads * 16, kScales = kKvHeads * 4;              // per layer and position
     static constexpr size_t kFullBytes = 2 * (kQWords * 4 + kScales * 2);                 // K + V, per layer and position
-    static constexpr int    kDevStep = 1024, kDevMin = 8192;
+    static constexpr int    kDevStep = 8192, kDevMin = 8192;
     static_assert(kDevMin >= kTcMinPos + kMaxVer); // passes that stream use Tensor Core attention only
 
     size_t vram_bytes = 0;
@@ -77,7 +77,9 @@ struct GlimmerHybridKv {
         return {side(d_full, dev_ctx, 0, layer), side(d_stage, n, dev_ctx, 0, 1), side(hd_full, n, dev_ctx, layer), dev_ctx};
     }
 
-    // `reserve`: VRAM that has to stay free after this call (graph instantiation + WDDM headroom)
+    // dev_ctx = max_ctx if that leaves `reserve` bytes of VRAM free, else the largest multiple of kDevStep that does. The first
+    // guess comes from the free VRAM before the allocation, then what is really free decides: under WDDM the first number moves
+    // by 100+ MiB while Windows makes room.
     bool init(int max_ctx, size_t reserve) {
         max_seq = max_ctx;
         vram_bytes = 0;
@@ -87,32 +89,43 @@ struct GlimmerHybridKv {
             cudaMemset(*p, 0, swa_elems * sizeof(half));
             vram_bytes += swa_elems * sizeof(half);
         }
-        size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        const char*  forced  = std::getenv("EMBER_KV_DEV_CTX");
         const size_t per_pos = (size_t)kFullLayers * kFullBytes;
-        const size_t budget  = free_b > reserve ? free_b - reserve : 0;
+        const size_t free_b  = free_vram(), budget = free_b > reserve ? free_b - reserve : 0;
         // VRAM for a split at n: n positions of all layers + the staging buffer, i.e. the other positions of one layer
         const ptrdiff_t fits = ((ptrdiff_t)budget - (ptrdiff_t)(kFullBytes * max_seq)) / (ptrdiff_t)(per_pos - kFullBytes);
-        dev_ctx = max_seq;
-        if (const char* e = std::getenv("EMBER_KV_DEV_CTX")) dev_ctx = std::min(max_seq, std::max(kDevMin, std::atoi(e) / kDevStep * kDevStep));
-        else if (budget < per_pos * max_seq) dev_ctx = std::min(max_seq, std::max(kDevMin, (int)std::max<ptrdiff_t>(fits, 0) / kDevStep * kDevStep));
-        const size_t dev_bytes = per_pos * dev_ctx, host_bytes = per_pos * (max_seq - dev_ctx), stage_bytes = host_bytes / kFullLayers;
-        if (cudaMalloc(&d_full, dev_bytes) != cudaSuccess) { free_all(); return false; }
-        cudaMemset(d_full, 0, dev_bytes);
-        vram_bytes += dev_bytes;
+        auto split_at = [&](ptrdiff_t n) { return (int)std::min<ptrdiff_t>(max_seq, std::max<ptrdiff_t>(kDevMin, n / kDevStep * kDevStep)); };
+        dev_ctx = forced ? split_at(std::atoi(forced)) : budget >= per_pos * max_seq ? max_seq : split_at(fits);
+        size_t dev_bytes = 0, host_bytes = 0, stage_bytes = 0;
+        for (;; dev_ctx = split_at(dev_ctx - 1)) {
+            dev_bytes = per_pos * dev_ctx; host_bytes = per_pos * (max_seq - dev_ctx); stage_bytes = host_bytes / kFullLayers;
+            const bool ok = cudaMalloc(&d_full, dev_bytes) == cudaSuccess &&
+                            (!stage_bytes || cudaMalloc(&d_stage, stage_bytes) == cudaSuccess);
+            if (ok) {
+                cudaMemset(d_full, 0, dev_bytes);
+                if (stage_bytes) cudaMemset(d_stage, 0, stage_bytes);
+                if (forced || dev_ctx <= kDevMin || free_vram() >= reserve) break;
+            } else if (forced || dev_ctx <= kDevMin) { free_all(); return false; }
+            if (d_full)  { cudaFree(d_full);  d_full  = nullptr; }
+            if (d_stage) { cudaFree(d_stage); d_stage = nullptr; }
+        }
+        vram_bytes += dev_bytes + stage_bytes;
         if (host_bytes) {
             if (cudaHostAlloc(&h_full, host_bytes, cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostGetDevicePointer(&hd_full, h_full, 0) != cudaSuccess ||
-                cudaMalloc(&d_stage, stage_bytes) != cudaSuccess) { free_all(); return false; }
+                cudaHostGetDevicePointer(&hd_full, h_full, 0) != cudaSuccess) { free_all(); return false; }
             std::memset(h_full, 0, host_bytes);
-            cudaMemset(d_stage, 0, stage_bytes);
-            vram_bytes += stage_bytes;
         }
         std::fprintf(stderr,
                      "[GLIMMER-KV] Hybrid KV ready: max_ctx=%d (39 SWA FP16=%.1f MiB + 13 Global Q4: %d positions in VRAM=%.1f MiB, %d in mapped host RAM=%.1f MiB + %.1f MiB VRAM staging)\n",
                      max_seq, (2.0 * swa_elems * 2) / 1048576.0, dev_ctx, dev_bytes / 1048576.0, max_seq - dev_ctx, host_bytes / 1048576.0,
                      stage_bytes / 1048576.0);
         return true;
+    }
+
+    static size_t free_vram() {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        return free_b;
     }
 
     void free_all() {

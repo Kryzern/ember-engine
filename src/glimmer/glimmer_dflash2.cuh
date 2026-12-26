@@ -43,7 +43,6 @@ constexpr int   kDfCoef      = 4 * kDfGroups;   // 1664
 constexpr int   kDfWindow    = 2048;
 constexpr int   kDfRing      = kDfWindow + 2 * kDfB; // window + a rejected block + slack (slot = pos % kDfRing)
 constexpr int   kDfRank      = 256;
-constexpr int   kDfTop       = 16;
 constexpr int   kDfMask      = 201818;
 constexpr int   kDfAttnSplit = 2;    // one wave of 128 CTAs
 constexpr float kDfEps       = 1e-5f;
@@ -555,8 +554,33 @@ constexpr int kDfSlots = kDfB - 1; // drafted slots 1..15, stored as rows 0..14 
 __global__ void gl_df_gather_kernel(
     const int32_t* __restrict__ cand, const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, uint16_t* __restrict__ rows) {
     const int side = blockIdx.x & 1, s = blockIdx.x >> 1, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const uint16_t* src = (side ? pred : succ) + (size_t)cand[s * kTopKMax + c] * kDfRank;
+    const uint16_t* src = (side ? pred : succ) + (size_t)cand[s * kDfTop + c] * kDfRank;
     reinterpret_cast<uint4*>(rows + (size_t)((side * kDfSlots + s) * kDfTop + c) * kDfRank)[lane] = reinterpret_cast<const uint4*>(src)[lane];
+}
+
+// Parameters of the next draft
+struct GlDraftCtl {
+    float    beta;    // selector score -> probability that the target continues with this candidate = softmax(beta * score)
+    float    q_beta;  // > 0: children are sampled from softmax(q_beta * score); 0: the best ones are taken (greedy target)
+    uint64_t seed;
+};
+// What the host needs to know about a draft, read back in one copy
+struct GlDraft {
+    int32_t toks[kMaxVer];
+    float   prob[kMaxVer];               // expected probability that the walk reaches node m
+    GlTree  tree;
+    // Sampled trees: the proposal distribution of every node's children, for exact rejection sampling on the host
+    int32_t cand[kDfSlots][kDfTop];      // candidates at depth d + 1
+    float   q[kMaxVer][kDfTop];          // weights of cand[depth[n]] as children of node n
+    uint8_t pick[kMaxVer];               // node m is candidate pick[m] of its parent
+};
+
+// Uniform in [0, 1): splitmix64 of (seed, i)
+__device__ __forceinline__ float gl_df_uniform(uint64_t seed, int i) {
+    uint64_t z = seed + (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return (float)(uint32_t)((z ^ (z >> 31)) >> 40) * (1.0f / 16777216.0f);
 }
 
 // Best-first speculative tree over the top-16 candidates of slots 1..15.
@@ -564,27 +588,41 @@ __global__ void gl_df_gather_kernel(
 // softmax(beta * score) is taken as the probability that the target continues with that candidate. Every step adds the
 // candidate with the highest cumulative probability over all nodes, so the first W nodes are the W-node tree with the
 // largest expected acceptance, for every W at once. `linear` keeps only the best child: the plain greedy chain.
-// cand/val come from gl_topk_merge_kernel (stride kTopKMax per row, row = slot - 1) and hold RAW lm_head outputs.
-// Out: toks[m], prob[m] (cumulative), tree. Grid: 1, 512 threads (16 warps = 16 candidates).
+// cand/val come from gl_topk_merge_kernel (stride kDfTop per row, row = slot - 1) and hold RAW lm_head outputs.
+// Sampled trees (ctl->q_beta > 0): a node has one open option, its next child, which is worth the expected probability of a
+// child drawn from q without replacement. The token is drawn AFTER the option has been chosen, and prob[m] is that expectation:
+// neither the shape of the tree nor prob[m] knows the token of node m, which is what makes rejection sampling exact.
+// Out: d->toks, prob, tree, cand, q, pick; toks (again, input of the verify pass). Grid: 1, 512 threads (16 warps = 16 candidates).
 __global__ __launch_bounds__(512)
 void gl_df_tree_kernel(
     const int32_t* __restrict__ cand, const float* __restrict__ val, const float* __restrict__ hproj,
-    const uint16_t* __restrict__ pred, const uint16_t* __restrict__ rows, const float* __restrict__ d_beta,
-    int32_t* __restrict__ toks, float* __restrict__ prob, GlTree* __restrict__ tree, bool softcap_post, bool linear) {
+    const uint16_t* __restrict__ pred, const uint16_t* __restrict__ rows, const GlDraftCtl* __restrict__ ctl,
+    int32_t* __restrict__ toks, GlTree* __restrict__ tree, GlDraft* __restrict__ out, bool softcap_post, bool linear) {
     constexpr int N = kMaxVer;
     __shared__ float   key[kDfRank], score[kDfTop], front[N * kDfTop], bv[N * kDfTop / 32], np[N];
     __shared__ int     bi[N * kDfTop / 32], depth[N], row_of[N];
+    __shared__ float   qw[N][kDfTop], opt[N]; // sampled trees: weights of the children not drawn yet, value of the next one
     __shared__ uint8_t anc[N][kTreeDepth];
     const int tid = threadIdx.x, c = tid >> 5, lane = tid & 31;
-    const float beta = *d_beta;
-    if (tid == 0) { depth[0] = 0; row_of[0] = -1; np[0] = 1.0f; }
+    const float beta = ctl->beta, q_beta = ctl->q_beta;
+    const bool  sampled = q_beta > 0.0f;
+    if (tid == 0) { depth[0] = 0; row_of[0] = -1; np[0] = 1.0f; out->toks[0] = toks[0]; out->prob[0] = 1.0f; out->pick[0] = 0; }
+    if (tid < kDfSlots * kDfTop) out->cand[tid / kDfTop][tid % kDfTop] = cand[tid];
+    // Sampled trees keep P(target takes candidate k behind node n) in front[n][k]. Expectation for the next child of n:
+    auto option = [&](int n) {
+        float w = 0.0f, e = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < kDfTop; ++k) { w += qw[n][k]; e += qw[n][k] * front[n * kDfTop + k]; }
+        return w > 0.0f ? np[n] * e / w : -1.0f;
+    };
     if (tid < kTreeDepth) anc[0][tid] = 0;
     __syncthreads();
     #pragma unroll 1
     for (int n = 0;; ++n) {
         const int d = depth[n];
         if (tid < kTreeDepth) tree->anc[n][tid] = anc[n][tid];
-        if (tid == 0) { tree->depth[n] = d; prob[n] = np[n]; }
+        if (tid < kTreeDepth) out->tree.anc[n][tid] = anc[n][tid];
+        if (tid == 0) { tree->depth[n] = d; out->tree.depth[n] = d; }
         if (n == N - 1) break;
         if (d < kDfSlots) { // children of node n: candidates of slot d + 1
             const uint16_t* pr = row_of[n] < 0 ? pred + (size_t)toks[0] * kDfRank : rows + (size_t)(kDfSlots * kDfTop + row_of[n]) * kDfRank;
@@ -599,7 +637,7 @@ void gl_df_tree_kernel(
             dot = gl_wsum(dot);
             if (lane == 0) {
                 // The pairwise term lives in raw logit space: output_multiplier scales the sum, not just the lm_head part
-                const float u = val[d * kTopKMax + c];
+                const float u = val[d * kDfTop + c];
                 score[c] = softcap_post ? kSoftcap * tanhf((u + dot) * (kOutMult / kSoftcap))
                                         : kSoftcap * tanhf(u * (kOutMult / kSoftcap)) + dot * kOutMult;
             }
@@ -611,12 +649,45 @@ void gl_df_tree_kernel(
                 float sum = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < kDfTop; ++i) sum += expf(beta * (score[i] - score[b]));
-                front[n * kDfTop + tid] = (linear && tid != b) ? -1.0f : np[n] * expf(beta * (score[tid] - score[b])) / sum;
+                const float pc = expf(beta * (score[tid] - score[b])) / sum;
+                front[n * kDfTop + tid] = sampled ? pc : (linear && tid != b) ? -1.0f : np[n] * pc;
+                if (sampled) out->q[n][tid] = qw[n][tid] = expf(q_beta * (score[tid] - score[b]));
             }
         } else if (tid < kDfTop) {
             front[n * kDfTop + tid] = -1.0f;
+            qw[n][tid] = 0.0f;
         }
         __syncthreads();
+        if (sampled) {
+            if (tid == 0) {
+                opt[n] = option(n);
+                int u = 0;
+                for (int i = 1; i <= n; ++i) if (opt[i] > opt[u]) u = i;
+                float w = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < kDfTop; ++k) w += qw[u][k];
+                float r = gl_df_uniform(ctl->seed, n) * w;
+                int k = -1;
+                for (int i = 0; i < kDfTop; ++i) {
+                    if (qw[u][i] <= 0.0f) continue;
+                    k = i;
+                    if (r < qw[u][i]) break;
+                    r -= qw[u][i];
+                }
+                const int du = depth[u], tok = cand[du * kDfTop + k];
+                out->prob[n + 1] = opt[u];
+                out->pick[n + 1] = (uint8_t)k;
+                out->toks[n + 1] = toks[n + 1] = tok;
+                depth[n + 1]  = du + 1;
+                row_of[n + 1] = du * kDfTop + k;
+                np[n + 1]     = np[u] * front[u * kDfTop + k];
+                for (int j = 0; j < kTreeDepth; ++j) anc[n + 1][j] = j <= du ? anc[u][j] : (uint8_t)(n + 1);
+                qw[u][k] = 0.0f;
+                opt[u] = linear ? -1.0f : option(u);
+            }
+            __syncthreads();
+            continue;
+        }
         // Best open candidate; ties go to the lower index
         if (tid < N * kDfTop) {
             float v = tid < (n + 1) * kDfTop ? front[tid] : -2.0f;
@@ -639,7 +710,8 @@ void gl_df_tree_kernel(
             depth[n + 1]  = du + 1;
             row_of[n + 1] = du * kDfTop + k;
             np[n + 1]     = bv[b];
-            toks[n + 1]   = cand[du * kTopKMax + k];
+            out->prob[n + 1] = bv[b];
+            out->toks[n + 1] = toks[n + 1] = cand[du * kDfTop + k];
             for (int j = 0; j < kTreeDepth; ++j) anc[n + 1][j] = j <= du ? anc[u][j] : (uint8_t)(n + 1);
         }
         __syncthreads();
@@ -675,8 +747,7 @@ struct GlimmerDFlash2 {
     float *xs    = nullptr;     // [3, kMaxSplit, kDfB] scales of the INT8 inputs
     uint16_t *cand_rows = nullptr; // [2, 15, 16, 256] codebook rows of the candidates
     uint16_t *mask_emb = nullptr; // [kDfH] VRAM copy of the mask token embedding (owned)
-    float    *prob  = nullptr;  // [kMaxVer] cumulative node probabilities (owned)
-    float    *d_beta = nullptr; // (owned) selector score -> acceptance probability, see gl_df_tree_kernel
+    GlDraftCtl *d_ctl = nullptr; // (owned)
     int32_t  *d_min = nullptr;  // (owned)
     int       sm_count = 70;
 
@@ -911,7 +982,7 @@ struct GlimmerDFlash2 {
             }
         }
 
-        ready = dev_alloc(prob, kMaxVer) && dev_alloc(d_beta, 1) && dev_alloc(d_min, 1) && dev_alloc(mask_emb, kDfH);
+        ready = dev_alloc(d_ctl, 1) && dev_alloc(d_min, 1) && dev_alloc(mask_emb, kDfH);
 
         std::fprintf(stderr,
                      "[glimmer-df2] %s: %.2f GiB VRAM (EXL3=%.2f GiB + conv/KV=%.3f GiB, scratch in target overlay) + 197 MiB host codebooks (causal=%d softcap_post=%d)\n",
@@ -922,9 +993,6 @@ struct GlimmerDFlash2 {
                      (int)is_causal, (int)softcap_post);
         return ready;
     }
-
-    // The drafter only has to be fast, not bit-stable across widths: exactly one resident wave per launch.
-    static int df_split(int n_cols, int sms, int max_split = kMaxSplit) { return gl_pick_split(n_cols, sms, max_split, kMmaOcc); }
 
     static constexpr size_t kDfPart = (size_t)kDfB * std::max({kMaxSplit * (kDfQDim + 2 * kDfKvDim), kMaxSplit * kDfH, 2 * 2 * kDfI,
                                                                kMaxSplit * 2 * kDfLayers * kDfKvDim});
@@ -961,7 +1029,7 @@ struct GlimmerDFlash2 {
     void sub_mul(cudaStream_t st, const Exl3Linear& W, int K, int split) {
         GlExl3Batch<> b;
         b.add(W, xq(0), part, K, kDfH, split, xsc(0));
-        launch_gl_exl3_batch<kDfB, true>(st, b, sm_count);
+        launch_gl_exl3_batch<kDfB, true>(st, b);
     }
 
     template <bool Q4>
@@ -974,12 +1042,12 @@ struct GlimmerDFlash2 {
     void record_context(cudaStream_t st, const float* taps, const int32_t* d_pos, const int* valid_rows, const int* row_map) {
         gl_exl3_rot_in_f16_kernel<<<dim3(kDfTapDim / 128, M), 32, 0, st>>>(taps, fc.suh, x_rot, kDfTapDim, valid_rows, row_map);
         GlDfCtxRot c;
-        c.split = df_split(kDfH, sm_count);
+        c.split = gl_pick_split(kDfH, sm_count);
         GlExl3Batch<> bf;
         bf.add(fc, x_rot, part, kDfTapDim, kDfH, c.split);
-        launch_gl_exl3_batch<M>(st, bf, sm_count);
+        launch_gl_exl3_batch<M>(st, bf);
 
-        const int sp = df_split(2 * kDfLayers * kDfKvDim, sm_count);
+        const int sp = gl_pick_split(2 * kDfLayers * kDfKvDim, sm_count);
         const size_t n = (size_t)sp * M * kDfKvDim, xn = (size_t)M * kDfH;
         c.part = part; c.svh = fc.svh; c.rows = M; c.w = hidden_norm; c.rot = x_rot; c.valid_rows = valid_rows;
         GlExl3Batch<2 * kDfLayers> b;
@@ -994,7 +1062,7 @@ struct GlimmerDFlash2 {
             b.add(l.v, x_rot + (2 * i + 1) * xn, part + (2 * i + 1) * n, kDfH, kDfKvDim, sp);
         }
         gl_df_ctx_rot_kernel<<<M, kResThreads, 0, st>>>(c);
-        launch_gl_exl3_batch<M>(st, b, sm_count);
+        launch_gl_exl3_batch<M>(st, b);
         gl_df_ctx_store_kernel<<<dim3(kDfKv, M, kDfLayers), 32, 0, st>>>(kv, sp, M, d_pos, valid_rows);
     }
 
@@ -1056,8 +1124,8 @@ struct GlimmerDFlash2 {
     void record_block(cudaStream_t st, const uint16_t* embd_mapped, const int32_t* toks, const int32_t* d_pos,
                       const half* head_suh, int8_t* head_xq, float* head_xs) {
         constexpr int B = kDfB;
-        const int sq = df_split(kDfQDim + 2 * kDfKvDim, sm_count), sg = df_split(2 * kDfI, sm_count, 2),
-                  sh = df_split(kDfH, sm_count), sd = std::max(sh, 3); // 3 splits of down_proj's K fit kDfRotBuf
+        const int sq = gl_pick_split(kDfQDim + 2 * kDfKvDim, sm_count), sg = gl_pick_split(2 * kDfI, sm_count, 2),
+                  sh = gl_pick_split(kDfH, sm_count), sd = std::max(sh, 3); // 3 splits of down_proj's K fit kDfRotBuf
         float* pk = part + (size_t)sq * B * kDfQDim;
         float* pv = pk + (size_t)sq * B * kDfKvDim;
         float* pu = part + (size_t)sg * B * kDfI;
@@ -1075,7 +1143,7 @@ struct GlimmerDFlash2 {
             bq.add(l.q, xq(0), part, kDfH, kDfQDim,  sq, xsc(0));
             bq.add(l.k, xq(1), pk,   kDfH, kDfKvDim, sq, xsc(1));
             bq.add(l.v, xq(2), pv,   kDfH, kDfKvDim, sq, xsc(2));
-            launch_gl_exl3_batch<B, true>(st, bq, sm_count);
+            launch_gl_exl3_batch<B, true>(st, bq);
             gl_df_qkv_prep_kernel<<<dim3(kDfHeads + kDfKv, B), 32, 0, st>>>(
                 part, l.q.svh, l.qn, q, GlDfKv{pk, pv, l.k.svh, l.v.svh, l.kn, {l.kv}}, sq, d_pos);
             gl_df_attn8_kernel<<<dim3(kDfHeads * kDfAttnSplit, 2), 256, 0, st>>>(q, GlDfRing{l.kv}, po, pml, d_pos, d_min, is_causal);
@@ -1089,7 +1157,7 @@ struct GlimmerDFlash2 {
             GlExl3Batch<> bm;
             bm.add(l.gate, xq(0), part, kDfH, kDfI, sg, xsc(0));
             bm.add(l.up,   xq(1), pu,   kDfH, kDfI, sg, xsc(1));
-            launch_gl_exl3_batch<B, true>(st, bm, sm_count);
+            launch_gl_exl3_batch<B, true>(st, bm);
             gl_df_swiglu_rot_kernel<<<dim3(sd, B), 256, 0, st>>>(part, pu, l.gate.svh, l.up.svh, l.down.suh, xq(0), xsc(0), sg, sd);
             sub_mul(st, l.down, kDfI, sd);
             prev = &l.down;
@@ -1100,9 +1168,9 @@ struct GlimmerDFlash2 {
     }
 
     // cand/val: raw top-16 of slots 1..15 (rows 0..14). toks[0] = anchor.
-    void record_tree(cudaStream_t st, const int32_t* cand, const float* val, int32_t* toks, GlTree* tree) {
+    void record_tree(cudaStream_t st, const int32_t* cand, const float* val, int32_t* toks, GlTree* tree, GlDraft* out) {
         gl_df_gather_kernel<<<2 * kDfSlots, 512, 0, st>>>(cand, d_pred, d_succ, cand_rows);
-        gl_df_tree_kernel<<<1, 512, 0, st>>>(cand, val, hproj, d_pred, cand_rows, d_beta, toks, prob, tree, softcap_post, linear);
+        gl_df_tree_kernel<<<1, 512, 0, st>>>(cand, val, hproj, d_pred, cand_rows, d_ctl, toks, tree, out, softcap_post, linear);
     }
 
     void set_min_pos(int p, cudaStream_t st) {
