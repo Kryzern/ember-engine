@@ -276,85 +276,6 @@ __global__ void gl_exl3_rot_in_f16_kernel(
     gl_store_xrot(x_rot_h + (size_t)m * K_dim, base, v);
 }
 
-// Fused 2-way input rotation (e.g. mlp_gate + mlp_up): reads x[m, K] ONCE -> writes 2 rotated buffers.
-// Saves 52 kernel launches + 52x activation reads per forward pass! Grid: dim3(K/128, M), 32 threads.
-__global__ void gl_pair_rot_in_f16_kernel(
-    const float* __restrict__ x,
-    const half* __restrict__  suh0,
-    const half* __restrict__  suh1,
-    half* __restrict__        rot0,
-    half* __restrict__        rot1,
-    int                       K_dim,
-    const int* __restrict__   valid_rows) {
-    const int m = blockIdx.y;
-    if (valid_rows && m >= *valid_rows) return;
-    const int lane = threadIdx.x & 31;
-    const int base = blockIdx.x * 128 + lane * 4;
-    const float4 a = *reinterpret_cast<const float4*>(x + (size_t)m * K_dim + base);
-    auto emit = [&](const half* suh, half* out) {
-        const float4 s = gl_load_h4(suh + base);
-        float v[4] = {a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w};
-        ember::exl3::warp_hadamard_128(v);
-        gl_store_xrot(out + (size_t)m * K_dim, base, v);
-    };
-    emit(suh0, rot0);
-    emit(suh1, rot1);
-}
-
-// Fused 3-way input rotation (DFlash-2 q/k/v): reads x[m, K] ONCE -> writes 3 rotated buffers.
-// Grid: dim3(K/128, M), 32 threads.
-__global__ void gl_triple_rot_in_f16_kernel(
-    const float* __restrict__ x,
-    const half* __restrict__  suh0,
-    const half* __restrict__  suh1,
-    const half* __restrict__  suh2,
-    half* __restrict__        rot0,
-    half* __restrict__        rot1,
-    half* __restrict__        rot2,
-    int                       K_dim,
-    const int* __restrict__   valid_rows) {
-    const int m = blockIdx.y;
-    if (valid_rows && m >= *valid_rows) return;
-    const int lane = threadIdx.x & 31;
-    const int base = blockIdx.x * 128 + lane * 4;
-    const float4 a = *reinterpret_cast<const float4*>(x + (size_t)m * K_dim + base);
-    auto emit = [&](const half* suh, half* out) {
-        const float4 s = gl_load_h4(suh + base);
-        float v[4] = {a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w};
-        ember::exl3::warp_hadamard_128(v);
-        gl_store_xrot(out + (size_t)m * K_dim, base, v);
-    };
-    emit(suh0, rot0);
-    emit(suh1, rot1);
-    emit(suh2, rot2);
-}
-
-// Fused SwiGLU + down_proj EXL3 input rotation:
-//   x_rot_h[m, 19968] = H_128((silu(gate[m]) * up[m]) * down_suh)
-// Grid: dim3(19968/128 = 156, M), 32 threads.
-__global__ void gl_swiglu_rot_in_f16_kernel(
-    const float* __restrict__ gate_m,
-    const float* __restrict__ up_m,
-    const half* __restrict__  down_suh,
-    half* __restrict__        x_rot_h,
-    const int* __restrict__   valid_rows) {
-    const int m = blockIdx.y;
-    if (valid_rows && m >= *valid_rows) return;
-    const int lane = threadIdx.x & 31;
-    const int base = blockIdx.x * 128 + lane * 4;
-    const float4 g = *reinterpret_cast<const float4*>(gate_m + (size_t)m * kI + base);
-    const float4 u = *reinterpret_cast<const float4*>(up_m   + (size_t)m * kI + base);
-    const float4 s = gl_load_h4(down_suh + base);
-    float v[4] = {
-        (g.x / (1.0f + expf(-g.x))) * u.x * s.x,
-        (g.y / (1.0f + expf(-g.y))) * u.y * s.y,
-        (g.z / (1.0f + expf(-g.z))) * u.z * s.z,
-        (g.w / (1.0f + expf(-g.w))) * u.w * s.w,
-    };
-    ember::exl3::warp_hadamard_128(v);
-    gl_store_xrot(x_rot_h + (size_t)m * kI, base, v);
-}
-
 // Deterministic split-K reduce + output Hadamard-128 + F16 svh. Grid: dim3(N/128, M), 32 threads.
 __global__ void gl_exl3_reduce_rot_out_kernel(
     const float* __restrict__ part,   // [split, rows, N]
@@ -383,74 +304,99 @@ __global__ void gl_exl3_reduce_rot_out_kernel(
 constexpr int kMmaSmemWords = 1024; // 8 warps x 2 tiles x 64 words (8.0 bpw), shared by every bit-width branch
 constexpr int kMaxSplit     = 8;
 
-// CTAs per SM: M <= 4 fits in 40 registers/thread; more rows need more registers to avoid spilling.
-template <int M_ROWS> constexpr int kMmaOcc = (M_ROWS <= 4) ? 6 : 5;
+// A warp walks S = 1 or 2 K-segments ("streams") at once. CTAs per SM: S = 1 runs 5 CTAs with 48 registers per thread
+// (6 starves the prefetch, 4 leaves memory latency exposed), S = 2 runs 3 CTAs with 80 registers, i.e. 6 segments per SM.
+constexpr int kMmaOcc = 5, kMmaOcc2 = 3;
 
-template <int K_BITS, bool HALF, int M_ROWS, int PASSES>
+template <int K_BITS, bool HALF, int M_ROWS, int PASSES, int S>
 __device__ __forceinline__ void gl_exl3_tiles(
     const half* __restrict__     x_rot_h,
     const uint32_t* __restrict__ trellis,
-    uint32_t* __restrict__       smem,     // [kMmaSmemWords]
-    int K_dim, int N_dim, int tn, int tk_start, int tk_end,
-    float (&d)[PASSES][4]) {
+    uint32_t* __restrict__       smem,     // [S * kMmaSmemWords]
+    int K_dim, int N_dim, int tn,
+    const int (&tk0)[S], const int (&tk1)[S], // K-tile range per stream; stream 0 is the longest
+    float (&d)[S][PASSES][4]) {
     using Win = ember::exl3::Q4wWindow<K_BITS, HALF>;
     constexpr int T = Win::tile_u32, NW = Win::NW;
     const int lane = threadIdx.x & 31, group = lane >> 2, tid4 = lane & 3;
     const Win win(lane);
-    uint32_t* ws = smem + (threadIdx.x >> 5) * 128;
+    uint32_t* ws = smem + (threadIdx.x >> 5) * (128 * S);
 
-    const size_t stride = (size_t)(N_dim >> 4) * T;
-    const uint32_t* g   = trellis + ((size_t)tk_start * (N_dim >> 4) + tn) * T;
+    // Loop state is kept small (48 registers at S = 1 even for PASSES = 2): 32-bit strides, one x pointer per stream.
+    const uint32_t stride = (uint32_t)(N_dim >> 4) * T;
+    const uint32_t x_hi   = (uint32_t)K_dim; // 8 rows of K halves, in uint4
+    const uint32_t* g[S];
+    const uint4* x[S];
+    #pragma unroll
+    for (int s = 0; s < S; ++s) {
+        g[s] = trellis + ((size_t)tk0[s] * (N_dim >> 4) + tn) * T;
+        x[s] = reinterpret_cast<const uint4*>(x_rot_h + (size_t)group * K_dim + (tk0[s] << 4)) + tid4;
+    }
 
     struct Pair { uint2 w[2]; uint4 x[PASSES]; };
-    auto load = [&](Pair& p, int tk) {
+    auto load = [&](Pair& p, int s) {
         #pragma unroll
         for (int t = 0; t < 2; ++t) {
             p.w[t] = make_uint2(0u, 0u);
-            if constexpr (T <= 32) { if (lane < T)     p.w[t].x = __ldg(g + lane); }
-            else                   { if (lane < T / 2) p.w[t]   = __ldg(reinterpret_cast<const uint2*>(g) + lane); }
-            g += stride;
+            if constexpr (T <= 32) { if (lane < T)     p.w[t].x = __ldg(g[s] + lane); }
+            else                   { if (lane < T / 2) p.w[t]   = __ldg(reinterpret_cast<const uint2*>(g[s]) + lane); }
+            g[s] += stride;
         }
         #pragma unroll
         for (int q = 0; q < PASSES; ++q) {
-            const int m = q * 8 + group;
             p.x[q] = make_uint4(0u, 0u, 0u, 0u);
-            if (m < M_ROWS) p.x[q] = __ldg(reinterpret_cast<const uint4*>(x_rot_h + (size_t)m * K_dim + (tk << 4)) + tid4);
+            if (q * 8 + group < M_ROWS) p.x[q] = __ldg(x[s] + q * x_hi);
         }
+        x[s] += 4;
+    };
+    // A stream past its end multiplies zero activations: its sums stay bit-exact.
+    auto drain = [](Pair& p) {
+        #pragma unroll
+        for (int q = 0; q < PASSES; ++q) p.x[q] = make_uint4(0u, 0u, 0u, 0u);
     };
 
-    if (tk_start >= tk_end) return;
-    Pair cur, nxt;
-    load(cur, tk_start);
+    const int len0 = (tk1[0] - tk0[0] + 1) >> 1, len1 = (S > 1) ? (tk1[S - 1] - tk0[S - 1] + 1) >> 1 : 0;
+    if (len0 <= 0) return;
+    Pair cur[S], nxt[S];
+    load(cur[0], 0);
+    if constexpr (S > 1) {
+        cur[1].w[0] = cur[1].w[1] = make_uint2(0u, 0u);
+        if (len1 > 0) load(cur[1], 1); else drain(cur[1]);
+    }
     #pragma unroll 1
-    for (int tk = tk_start; tk < tk_end; tk += 2) {
-        if (tk + 2 < tk_end) load(nxt, tk + 2);
+    for (int k = 1; k <= len0; ++k) {
+        // Park the current pairs first: their weight registers are free before the next ones are loaded.
         #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            if constexpr (T <= 32) { if (lane < T)     ws[t * 64 + lane] = cur.w[t].x; }
-            else                   { if (lane < T / 2) reinterpret_cast<uint2*>(ws + t * 64)[lane] = cur.w[t]; }
+        for (int i = 0; i < 2 * S; ++i) {
+            const uint2 w = cur[i >> 1].w[i & 1];
+            if constexpr (T <= 32) { if (lane < T)     ws[i * 64 + lane] = w.x; }
+            else                   { if (lane < T / 2) reinterpret_cast<uint2*>(ws + i * 64)[lane] = w; }
         }
+        if (k < len0) load(nxt[0], 0);
+        if constexpr (S > 1) { nxt[1] = cur[1]; if (k < len1) load(nxt[1], 1); else drain(nxt[1]); }
         __syncwarp();
         #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int i = 0; i < 2 * S; ++i) {
+            const int s = i >> 1, t = i & 1;
             uint32_t w[NW], a0, a1, a2, a3;
             #pragma unroll
-            for (int i = 0; i < NW; ++i) w[i] = ws[t * 64 + win.at[i]];
+            for (int n = 0; n < NW; ++n) w[n] = ws[i * 64 + win.at[n]];
             win.decode_f16(w, a0, a1, a2, a3);
             #pragma unroll
             for (int q = 0; q < PASSES; ++q) {
-                gl_mma_m16n8k16_f16(d[q][0], d[q][1], d[q][2], d[q][3], a0, a1, a2, a3,
-                                    t ? cur.x[q].z : cur.x[q].x, t ? cur.x[q].w : cur.x[q].y);
+                gl_mma_m16n8k16_f16(d[s][q][0], d[s][q][1], d[s][q][2], d[s][q][3], a0, a1, a2, a3,
+                                    t ? cur[s].x[q].z : cur[s].x[q].x, t ? cur[s].x[q].w : cur[s].x[q].y);
             }
         }
         __syncwarp();
-        cur = nxt;
+        #pragma unroll
+        for (int s = 0; s < S; ++s) cur[s] = nxt[s];
     }
 }
 
 // Single matrix, no split, fused output H_128 + svh (lm_head, DFlash-2). Grid: N / 128, 256 threads.
 template <int K_BITS, bool HALF, int M_ROWS>
-__global__ __launch_bounds__(256, kMmaOcc<M_ROWS>)
+__global__ __launch_bounds__(256, kMmaOcc)
 void gl_exl3_mma_kernel(
     const half* __restrict__     x_rot_h,
     const uint32_t* __restrict__ trellis,
@@ -461,8 +407,10 @@ void gl_exl3_mma_kernel(
     constexpr int PASSES = (M_ROWS > 8) ? 2 : 1;
     __shared__ __align__(8) uint32_t smem[kMmaSmemWords];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tid4 = lane & 3;
-    float d[PASSES][4] = {};
-    gl_exl3_tiles<K_BITS, HALF, M_ROWS, PASSES>(x_rot_h, trellis, smem, K_dim, N_dim, blockIdx.x * 8 + warp, 0, K_dim >> 4, d);
+    float acc[1][PASSES][4] = {};
+    const int tk0[1] = {0}, tk1[1] = {K_dim >> 4};
+    gl_exl3_tiles<K_BITS, HALF, M_ROWS, PASSES, 1>(x_rot_h, trellis, smem, K_dim, N_dim, blockIdx.x * 8 + warp, tk0, tk1, acc);
+    const float (&d)[PASSES][4] = acc[0];
 
     float* s_out = reinterpret_cast<float*>(smem); // [8][128]
     const int c0 = warp * 16 + group, m0 = tid4 * 2;
@@ -486,7 +434,7 @@ void gl_exl3_mma_kernel(
     }
 }
 
-// Up to 4 matrices of any shape / bit-width in ONE launch. Each block computes 128 columns over 1/split of K and
+// Up to NJ matrices of any shape / bit-width in ONE launch. Each block computes 128 columns over 1/split of K and
 // stores raw partials part[split, M, N]: no memset, no atomics, bit-reproducible. The consumer reduces them.
 struct GlExl3Job {
     const uint32_t* trellis;
@@ -494,88 +442,111 @@ struct GlExl3Job {
     float*          part;
     int             K, N, w16, split;
 };
+template <int NJ = 4>
 struct GlExl3Batch {
-    GlExl3Job job[4] = {};
+    GlExl3Job job[NJ] = {};
     int       n      = 0;
     void add(const Exl3Linear& W, const half* x_rot, float* part, int K, int N, int split) {
         job[n++] = {W.trellis, x_rot, part, K, N, W.w16, split};
     }
-    int blocks() const {
+    int blocks(int streams) const {
         int b = 0;
-        for (int i = 0; i < n; ++i) b += job[i].N / 128 * job[i].split;
+        for (int i = 0; i < n; ++i) b += job[i].N / 128 * ((job[i].split + streams - 1) / streams);
         return b;
     }
 };
 
-template <int M_ROWS>
-__global__ __launch_bounds__(256, kMmaOcc<M_ROWS>)
-void gl_exl3_batch_kernel(GlExl3Batch b) {
+// One CTA computes S consecutive splits of its 128 columns; the partials do not depend on S.
+template <int M_ROWS, int NJ, int S>
+__global__ __launch_bounds__(256, (S == 1 ? kMmaOcc : kMmaOcc2))
+void gl_exl3_batch_kernel(GlExl3Batch<NJ> b) {
     constexpr int PASSES = (M_ROWS > 8) ? 2 : 1;
-    __shared__ __align__(8) uint32_t smem[kMmaSmemWords];
-    int i = 0, blk = blockIdx.x;
-    while (i < b.n - 1 && blk >= (b.job[i].N >> 7) * b.job[i].split) {
-        blk -= (b.job[i].N >> 7) * b.job[i].split;
-        ++i;
-    }
-    const GlExl3Job j = b.job[i];
-    const int nblk = j.N >> 7, split = blk / nblk;
-    const int tn   = (blk - split * nblk) * 8 + (threadIdx.x >> 5);
-    const int per  = (((j.K >> 5) + j.split - 1) / j.split) * 2; // tile pairs stay together
-    const int tk0  = split * per, tk1 = min(tk0 + per, j.K >> 4);
+    __shared__ __align__(8) uint32_t smem[S * kMmaSmemWords];
+    // {job, first split, 16-column tile} of this warp. The volatile read of ctaid keeps the compiler from carrying the
+    // output pointers through the tile loop: they are looked up again afterwards.
+    auto locate = [&](int& split, int& tn) {
+        int i = 0, blk;
+        asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(blk));
+        for (int n; i < b.n - 1 && blk >= (n = (b.job[i].N >> 7) * ((b.job[i].split + S - 1) / S)); ++i) blk -= n;
+        const int nblk = b.job[i].N >> 7, part = blk / nblk;
+        split = part * S;
+        tn    = (blk - part * nblk) * 8 + (threadIdx.x >> 5);
+        return i;
+    };
 
-    float d[PASSES][4] = {};
-    #define GL_EXL3_CASE(W16, KB, HLF) \
-        case W16: gl_exl3_tiles<KB, HLF, M_ROWS, PASSES>(j.x_rot, j.trellis, smem, j.K, j.N, tn, tk0, tk1, d); break;
-    switch (j.w16) {
-        GL_EXL3_CASE(40,  2, true)
-        GL_EXL3_CASE(48,  3, false)
-        GL_EXL3_CASE(56,  3, true)
-        GL_EXL3_CASE(64,  4, false)
-        GL_EXL3_CASE(72,  4, true)
-        GL_EXL3_CASE(80,  5, false)
-        GL_EXL3_CASE(96,  6, false)
-        GL_EXL3_CASE(112, 7, false)
-        GL_EXL3_CASE(128, 8, false)
-        default: break;
-    }
-    #undef GL_EXL3_CASE
-
-    const int lane = threadIdx.x & 31, m0 = (lane & 3) * 2;
-    float* out = j.part + (size_t)split * M_ROWS * j.N + tn * 16 + (lane >> 2);
-    #pragma unroll
-    for (int q = 0; q < PASSES; ++q) {
+    float d[S][PASSES][4] = {};
+    {
+        int split, tn, tk0[S], tk1[S];
+        const GlExl3Job j = b.job[locate(split, tn)];
+        const int per = (((j.K >> 5) + j.split - 1) / j.split) * 2, end = j.K >> 4; // tile pairs stay together
         #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const int m = q * 8 + m0 + r;
-            if (m < M_ROWS) {
-                out[(size_t)m * j.N]     = d[q][r];
-                out[(size_t)m * j.N + 8] = d[q][r + 2];
+        for (int s = 0; s < S; ++s) {
+            tk0[s] = min((split + s) * per, end);
+            tk1[s] = min(tk0[s] + per, end);
+        }
+        #define GL_EXL3_CASE(W16, KB, HLF) \
+            case W16: gl_exl3_tiles<KB, HLF, M_ROWS, PASSES, S>(j.x_rot, j.trellis, smem, j.K, j.N, tn, tk0, tk1, d); break;
+        switch (j.w16) {
+            GL_EXL3_CASE(40,  2, true)
+            GL_EXL3_CASE(48,  3, false)
+            GL_EXL3_CASE(56,  3, true)
+            GL_EXL3_CASE(64,  4, false)
+            GL_EXL3_CASE(72,  4, true)
+            GL_EXL3_CASE(80,  5, false)
+            GL_EXL3_CASE(96,  6, false)
+            GL_EXL3_CASE(112, 7, false)
+            GL_EXL3_CASE(128, 8, false)
+            default: break;
+        }
+        #undef GL_EXL3_CASE
+    }
+
+    int split, tn;
+    const GlExl3Job j = b.job[locate(split, tn)];
+    const int lane = threadIdx.x & 31, m0 = (lane & 3) * 2;
+    #pragma unroll
+    for (int s = 0; s < S; ++s) {
+        if (split + s >= j.split) break;
+        float* out = j.part + (size_t)(split + s) * M_ROWS * j.N + tn * 16 + (lane >> 2);
+        #pragma unroll
+        for (int q = 0; q < PASSES; ++q) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int m = q * 8 + m0 + r;
+                if (m < M_ROWS) {
+                    out[(size_t)m * j.N]     = d[s][q][r];
+                    out[(size_t)m * j.N + 8] = d[s][q][r + 2];
+                }
             }
         }
     }
 }
 
-// Largest split that keeps every block of a launch resident at once (one wave, no straggler tail).
-template <int M_ROWS>
-inline int gl_pick_split(int n_cols, int sm_count, int max_split = kMaxSplit) {
-    return std::min(max_split, std::max(1, sm_count * kMmaOcc<M_ROWS> / (n_cols / 128)));
+// Split-K count: about `occ` CTAs per SM for one launch. The split sets the float summation order, so for the target
+// model it must not depend on M: with one split for all widths, a row's logits are bit-identical between M = 1 decode
+// and M = 2..16 verification. kSplitOcc = 6 keeps the M = 1 results of v2.2 Pass 1 (KL references stay valid).
+constexpr int kSplitOcc = 6;
+inline int gl_pick_split(int n_cols, int sm_count, int max_split = kMaxSplit, int occ = kSplitOcc) {
+    return std::min(max_split, std::max(1, sm_count * occ / (n_cols / 128)));
 }
 
-template <int M_ROWS>
-inline void launch_gl_exl3_batch(cudaStream_t st, const GlExl3Batch& b) {
-    gl_exl3_batch_kernel<M_ROWS><<<b.blocks(), 256, 0, st>>>(b);
+template <int M_ROWS, int NJ>
+inline void launch_gl_exl3_batch(cudaStream_t st, const GlExl3Batch<NJ>& b, int sm_count) {
+    // Never leave a straggler wave: pair up splits when one per CTA would not fit on the GPU at once
+    if (b.blocks(1) <= kMmaOcc * sm_count) gl_exl3_batch_kernel<M_ROWS, NJ, 1><<<b.blocks(1), 256, 0, st>>>(b);
+    else                                   gl_exl3_batch_kernel<M_ROWS, NJ, 2><<<b.blocks(2), 256, 0, st>>>(b);
 }
 
 // y_out[M, N] = W @ x. split_k > 1 needs `part` [split_k, M, N] as scratch.
 template <int M_ROWS>
 inline void launch_gl_exl3_mma(
     cudaStream_t st, const Exl3Linear& W, const half* x_rot_h, float* y_out,
-    int K_dim, int N_dim, int split_k = 1, const int* d_valid = nullptr, float* part = nullptr) {
+    int K_dim, int N_dim, int split_k = 1, const int* d_valid = nullptr, float* part = nullptr, int sm_count = 70) {
     const int n_blocks = N_dim / 128;
     if (split_k > 1 && part) {
-        GlExl3Batch b;
+        GlExl3Batch<> b;
         b.add(W, x_rot_h, part, K_dim, N_dim, split_k);
-        launch_gl_exl3_batch<M_ROWS>(st, b);
+        launch_gl_exl3_batch<M_ROWS>(st, b, sm_count);
         gl_exl3_reduce_rot_out_kernel<<<dim3(n_blocks, M_ROWS), 32, 0, st>>>(part, y_out, W.svh, N_dim, split_k, M_ROWS, d_valid);
         return;
     }
@@ -1083,12 +1054,6 @@ __global__ void gl_logit_softcap_kernel(float* __restrict__ logits, int stride_n
     float* p = logits + (size_t)blockIdx.y * stride_n + c;
     constexpr float kMultOverCap = kOutMult / kSoftcap;
     *p = kSoftcap * tanhf((*p) * kMultOverCap);
-}
-
-__global__ void gl_logit_scale_only_kernel(float* __restrict__ logits, int stride_n) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    if (c >= kVocab) return;
-    logits[(size_t)blockIdx.y * stride_n + c] *= kOutMult;
 }
 
 // Repetition + presence penalty over generated history window.

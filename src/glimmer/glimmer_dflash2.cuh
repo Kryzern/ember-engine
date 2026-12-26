@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -36,13 +37,12 @@ constexpr int   kDfKvDim     = kDfKv * kDfD;    // 1024
 constexpr int   kDfTapDim    = 5 * kDfH;        // 33280
 constexpr int   kDfGroups    = kDfH / 16;       // 416
 constexpr int   kDfCoef      = 4 * kDfGroups;   // 1664
-constexpr int   kDfRing      = 4096;
-constexpr int   kDfRingMask  = kDfRing - 1;
 constexpr int   kDfWindow    = 2048;
+constexpr int   kDfRing      = kDfWindow + 2 * kDfB; // window + a rejected block + slack (slot = pos % kDfRing)
 constexpr int   kDfRank      = 256;
 constexpr int   kDfTop       = 16;
 constexpr int   kDfMask      = 201818;
-constexpr int   kDfAttnSplit = 4;
+constexpr int   kDfAttnSplit = 2;    // one wave of 128 CTAs
 constexpr float kDfEps       = 1e-5f;
 constexpr float kDfTheta     = 500000.0f;
 
@@ -54,43 +54,51 @@ struct DfQ8 {
     int           K  = 0;
 };
 
-__device__ __forceinline__ uint32_t gl_df_i8x2_half2(uint32_t v) {
-    const half2 h = __floats2half2_rn((float)(int8_t)(v & 255u), (float)(int8_t)((v >> 8) & 255u));
+// Two int8 (low 16 bits) -> half2, exact: 1024 + (v ^ 0x80) is written straight into the mantissa, then -1152.
+__device__ __forceinline__ uint32_t gl_df_i8x2_half2(uint32_t v, uint32_t sel) {
+    const uint32_t u = __byte_perm(v ^ 0x80808080u, 0x64646464u, sel);
+    constexpr uint32_t bias = 0xE480E480u; // -1152
+    const half2 h = __hadd2(*reinterpret_cast<const half2*>(&u), *reinterpret_cast<const half2*>(&bias));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// y[rows, N] = W_q8[N, K] @ x[rows, K] (rows rounded to multiple of 8). Grid: dim3(N/16, rows/8), 256 threads.
-__global__ void gl_df_q8_mma_kernel(DfQ8 W, const float* __restrict__ x, float* __restrict__ y) {
+// y[16, N] = W_q8[N, K] @ x[16, K], x in gl_store_xrot layout. Weights are read once for all 16 rows.
+// Grid: N / 16, 512 threads; each of the 16 warps owns 1/16 of the K-tile pairs.
+__global__ __launch_bounds__(512)
+void gl_df_q8_mma_kernel(DfQ8 W, const half* __restrict__ xh, float* __restrict__ y) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tid4 = lane & 3;
-    const int tiles = W.K >> 4;
-    const int per   = (tiles + 7) / 8;
-    const int t0    = warp * per;
-    const int t1    = min(t0 + per, tiles);
-    const uint2* w  = reinterpret_cast<const uint2*>(W.w + ((size_t)blockIdx.x * tiles + t0) * 256) + lane;
-    const float* xr = x + (size_t)(blockIdx.y * 8 + group) * W.K + t0 * 16 + tid4 * 2;
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int t = t0; t < t1; ++t, w += 32, xr += 16) {
-        const uint2 v = __ldg(w);
-        const half2 h0 = __floats2half2_rn(xr[0], xr[1]);
-        const half2 h1 = __floats2half2_rn(xr[8], xr[9]);
-        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
-        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
-        gl_mma_m16n8k16_f16(d0, d1, d2, d3,
-                            gl_df_i8x2_half2(v.x), gl_df_i8x2_half2(v.x >> 16),
-                            gl_df_i8x2_half2(v.y), gl_df_i8x2_half2(v.y >> 16), b0, b1);
-    }
-    __shared__ float4 part[8][32];
-    part[warp][lane] = make_float4(d0, d1, d2, d3);
-    __syncthreads();
-    if (warp == 0) {
-        float4 a = part[0][lane];
+    const int pairs = W.K >> 5, per = (pairs + 15) / 16;
+    const int p0 = warp * per, p1 = min(p0 + per, pairs);
+    const uint2* w = reinterpret_cast<const uint2*>(W.w + ((size_t)blockIdx.x * pairs + p0) * 512) + lane;
+    const uint4* x = reinterpret_cast<const uint4*>(xh + (size_t)group * W.K + p0 * 32) + tid4;
+    const size_t x_hi = (size_t)W.K;  // 8 rows of K halves, in uint4
+    float d[2][4] = {};
+    #pragma unroll 4
+    for (int p = p0; p < p1; ++p, w += 64, x += 4) {
+        const uint2 wt[2] = {__ldg(w), __ldg(w + 32)};
+        const uint4 xt[2] = {__ldg(x), __ldg(x + x_hi)};
         #pragma unroll
-        for (int i = 1; i < 8; ++i) {
-            const float4 b = part[i][lane];
+        for (int t = 0; t < 2; ++t) {
+            const uint32_t a0 = gl_df_i8x2_half2(wt[t].x, 0x4140u), a1 = gl_df_i8x2_half2(wt[t].x, 0x4342u);
+            const uint32_t a2 = gl_df_i8x2_half2(wt[t].y, 0x4140u), a3 = gl_df_i8x2_half2(wt[t].y, 0x4342u);
+            #pragma unroll
+            for (int q = 0; q < 2; ++q)
+                gl_mma_m16n8k16_f16(d[q][0], d[q][1], d[q][2], d[q][3], a0, a1, a2, a3,
+                                    t ? xt[q].z : xt[q].x, t ? xt[q].w : xt[q].y);
+        }
+    }
+    __shared__ float4 part[2][16][32];
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) part[q][warp][lane] = make_float4(d[q][0], d[q][1], d[q][2], d[q][3]);
+    __syncthreads();
+    if (warp < 2) {
+        float4 a = part[warp][0][lane];
+        #pragma unroll
+        for (int i = 1; i < 16; ++i) {
+            const float4 b = part[warp][i][lane];
             a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
         }
-        const int r0 = blockIdx.x * 16 + group, r1 = r0 + 8;
-        const int m  = blockIdx.y * 8 + tid4 * 2;
+        const int r0 = blockIdx.x * 16 + group, r1 = r0 + 8, m = warp * 8 + tid4 * 2;
         const float s0 = W.sc[r0], s1 = W.sc[r1];
         y[(size_t)m       * W.N + r0] = a.x * s0;
         y[(size_t)(m + 1) * W.N + r0] = a.y * s0;
@@ -99,110 +107,218 @@ __global__ void gl_df_q8_mma_kernel(DfQ8 W, const float* __restrict__ x, float* 
     }
 }
 
-// Standard RMSNorm (w, NO +1) for DFlash2 rows. Grid: rows, 256 threads (26 elems/thread = 6656 exact!).
-__global__ void gl_df_norm_kernel(
-    const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
-    const int* __restrict__ valid_rows) {
-    const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    if (valid_rows && r >= *valid_rows) return;
-    const float* xr = x + (size_t)r * kDfH;
-    float* yr       = y + (size_t)r * kDfH;
-    float v[26], ss = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 26; ++i) {
-        const int c = i * 256 + tid;
-        v[i] = xr[c];
-        ss += v[i] * v[i];
-    }
-    ss = gl_wsum(ss);
-    __shared__ float sw[8];
-    if (lane == 0) sw[warp] = ss;
-    __syncthreads();
-    float tot = 0.0f;
-    #pragma unroll
-    for (int wi = 0; wi < 8; ++wi) tot += sw[wi];
-    const float s = rsqrtf(tot * (1.0f / (float)kDfH) + kDfEps);
-    #pragma unroll
-    for (int i = 0; i < 26; ++i) {
-        const int c = i * 256 + tid;
-        yr[c] = v[i] * s * w[c];
-    }
-}
-
-// Raw un-normed target embedding lookup for anchor (row 0) + mask token (rows 1..15).
+// Raw un-normed target embedding for the anchor (row 0, host-mapped) + mask token (rows 1..15, VRAM copy).
 // Matches MuseGlimmerTextNormedEmbedding comment: DFlash embeds WITHOUT weightless embed_norm!
 // Grid: dim3(26, kDfB), 256 threads.
 __global__ void gl_df_embed_kernel(
-    const uint16_t* __restrict__ embd_mapped, const int32_t* __restrict__ anchor, float* __restrict__ h) {
-    const int c  = blockIdx.x * 256 + threadIdx.x;
-    const int r  = blockIdx.y;
-    const int id = r ? kDfMask : *anchor;
-    h[(size_t)r * kDfH + c] = gl_bf16(embd_mapped[(size_t)id * kDfH + c]);
+    const uint16_t* __restrict__ embd_mapped, const uint16_t* __restrict__ mask_emb,
+    const int32_t* __restrict__ anchor, float* __restrict__ h) {
+    const int c = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+    h[(size_t)r * kDfH + c] = gl_bf16(r ? mask_emb[c] : embd_mapped[(size_t)(*anchor) * kDfH + c]);
 }
 
-// Dynamic 2-tap grouped conv (kernel=2, group=16). side 0 writes y, side 1 adds to residual y.
-// Grid: dim3(26, kDfB), 256 threads.
-__global__ void gl_df_conv_kernel(
-    const float* __restrict__ x, const float* __restrict__ coef,
-    const float* __restrict__ base, float* __restrict__ y, int side) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    const int r = blockIdx.y;
-    const int g = c >> 4;
-    const float* b = base + (size_t)side * 2 * kDfH;
-    const float* d = coef + (size_t)r * kDfCoef + side * 2 * kDfGroups;
-    float v = (b[c] + d[g]) * x[(size_t)r * kDfH + c];
-    if (r > 0) v += (b[kDfH + c] + d[kDfGroups + g]) * x[(size_t)(r - 1) * kDfH + c];
-    if (side) y[(size_t)r * kDfH + c] += v;
-    else      y[(size_t)r * kDfH + c]  = v;
+// Dynamic 2-tap grouped conv (kernel=2, group=16) on 4 columns of one row: cur = x[r], prev = x[r - 1] (0 for r = 0).
+__device__ __forceinline__ float4 gl_df_conv4(
+    const float4& cur, const float4& prev, const float* coef, const float* base, int r, int col, int side) {
+    const float* d  = coef + (size_t)r * kDfCoef + side * 2 * kDfGroups + (col >> 4);
+    const float4 b0 = *reinterpret_cast<const float4*>(base + (size_t)side * 2 * kDfH + col);
+    const float4 b1 = *reinterpret_cast<const float4*>(base + (size_t)(side * 2 + 1) * kDfH + col);
+    const float d0 = d[0], d1 = d[kDfGroups];
+    return make_float4((b0.x + d0) * cur.x + (b1.x + d1) * prev.x, (b0.y + d0) * cur.y + (b1.y + d1) * prev.y,
+                       (b0.z + d0) * cur.z + (b1.z + d1) * prev.z, (b0.w + d0) * cur.w + (b1.w + d1) * prev.w);
 }
 
-__device__ __forceinline__ void gl_df_norm_rope(
-    const float* __restrict__ x, const float* __restrict__ w, int pos, int i, float& a, float& b) {
-    a = x[i]; b = x[i + 64];
-    float ss = a * a + b * b;
-    __shared__ float part[2];
+// Sum over 416 threads (13 warps), then the RMSNorm factor of a 6656-wide row.
+__device__ __forceinline__ float gl_df_inv_rms(float ss) {
+    __shared__ float sw[13];
     ss = gl_wsum(ss);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
+    if ((threadIdx.x & 31) == 0) sw[threadIdx.x >> 5] = ss;
     __syncthreads();
-    const float s = rsqrtf((part[0] + part[1]) * (1.0f / (float)kDfD) + kDfEps);
-    const float u = a * s * w[i], v = b * s * w[i + 64];
-    float sn, cs;
-    sincosf((float)pos * powf(kDfTheta, -(float)i / 64.0f), &sn, &cs);
-    a = u * cs - v * sn;
-    b = v * cs + u * sn;
+    float tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 13; ++w) tot += sw[w];
+    return rsqrtf(tot * (1.0f / (float)kDfH) + kDfEps);
 }
 
-// In-place Q norm + RoPE for block rows 0..15. Grid: dim3(kDfHeads, kDfB), 64 threads.
-__global__ void gl_df_rope_q_kernel(float* __restrict__ q, const float* __restrict__ qn, const int32_t* __restrict__ d_pos) {
-    const int i = threadIdx.x, r = blockIdx.y;
-    float* qp = q + (size_t)r * kDfQDim + blockIdx.x * kDfD;
-    float a, b;
-    gl_df_norm_rope(qp, qn, *d_pos + r, i, a, b);
-    qp[i] = a; qp[i + 64] = b;
+// Everything between o/down partials and the next conv projection, one row per block:
+//   h += conv(H_128(sum(part)) * svh, side 1)       (skipped when !HAS_SUB, i.e. right after embed)
+//   x = xh = RMSNorm(h) * w                         (x: FP32 rows, xh: FP16 MMA layout)
+//   head_rot[r - 1] = H_128(x * head_suh), r >= 1   (final norm only: row 0 of the block is never selected)
+// Grid: kDfB, 416 threads.
+struct GlDfStep {
+    const float *part = nullptr, *coef = nullptr, *base = nullptr;
+    const half  *svh  = nullptr;
+    int          split = 1;
+    float       *h = nullptr, *x = nullptr;
+    const float *w = nullptr;
+    half        *xh = nullptr;
+    const half  *head_suh = nullptr;
+    half        *head_rot = nullptr;
+};
+
+template <bool HAS_SUB>
+__global__ __launch_bounds__(kResThreads)
+void gl_df_step_kernel(GlDfStep a) {
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    auto col = [&](int g) { return (warp * 4 + g) * 128 + lane * 4; };
+    float4 h[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float4* hp = reinterpret_cast<float4*>(a.h + (size_t)r * kDfH + col(g));
+        h[g] = *hp;
+        if constexpr (HAS_SUB) {
+            float v[4], u[4] = {};
+            gl_reduce_rot_out(a.part, a.svh, a.split, kDfB, kDfH, r, col(g), v);
+            if (r > 0) gl_reduce_rot_out(a.part, a.svh, a.split, kDfB, kDfH, r - 1, col(g), u);
+            const float4 y = gl_df_conv4(make_float4(v[0], v[1], v[2], v[3]), make_float4(u[0], u[1], u[2], u[3]),
+                                         a.coef, a.base, r, col(g), 1);
+            h[g].x += y.x; h[g].y += y.y; h[g].z += y.z; h[g].w += y.w;
+            *hp = h[g];
+        }
+        ss += h[g].x * h[g].x + h[g].y * h[g].y + h[g].z * h[g].z + h[g].w * h[g].w;
+    }
+    const float s = gl_df_inv_rms(ss);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float4 w = *reinterpret_cast<const float4*>(a.w + col(g));
+        float v[4] = {h[g].x * s * w.x, h[g].y * s * w.y, h[g].z * s * w.z, h[g].w * s * w.w};
+        *reinterpret_cast<float4*>(a.x + (size_t)r * kDfH + col(g)) = make_float4(v[0], v[1], v[2], v[3]);
+        gl_store_xrot(a.xh + (size_t)r * kDfH, col(g), v);
+        if (a.head_rot && r > 0) {
+            const float4 su = gl_load_h4(a.head_suh + col(g));
+            v[0] *= su.x; v[1] *= su.y; v[2] *= su.z; v[3] *= su.w;
+            ember::exl3::warp_hadamard_128(v);
+            gl_store_xrot(a.head_rot + (size_t)(r - 1) * kDfH, col(g), v);
+        }
+    }
 }
 
-// K norm + RoPE and K/V store into FP16 ring [4096, 8, 128]. Grid: dim3(kDfKv, rows), 64 threads.
-__global__ void gl_df_store_kv_kernel(
-    const float* __restrict__ k_buf, const float* __restrict__ v_buf,
-    const float* __restrict__ kn, half* __restrict__ kc, half* __restrict__ vc,
-    const int32_t* __restrict__ d_pos, const int* __restrict__ valid_rows) {
-    const int i = threadIdx.x, r = blockIdx.y, h = blockIdx.x;
-    if (valid_rows && r >= *valid_rows) return;
-    const int pos = *d_pos + r;
-    const float* kp = k_buf + (size_t)r * kDfKvDim + h * kDfD;
-    const float* vp = v_buf + (size_t)r * kDfKvDim + h * kDfD;
-    float a, b;
-    gl_df_norm_rope(kp, kn, pos, i, a, b);
-    const size_t at = ((size_t)(pos & kDfRingMask) * kDfKv + h) * kDfD;
-    kc[at + i]      = __float2half_rn(a);
-    kc[at + i + 64] = __float2half_rn(b);
-    vc[at + i]      = __float2half_rn(vp[i]);
-    vc[at + i + 64] = __float2half_rn(vp[i + 64]);
+// rot[i][r] = H_128(conv(x, side 0)[r] * suh[i]). Grid: dim3(kDfH / 128, kDfB), 32 threads.
+template <int N_ROT>
+struct GlDfConvRot {
+    const float *x, *coef, *base;
+    const half  *suh[N_ROT];
+    half        *rot[N_ROT];
+};
+template <int N_ROT>
+__global__ __launch_bounds__(32)
+void gl_df_conv_rot_kernel(GlDfConvRot<N_ROT> a) {
+    const int r = blockIdx.y, col = blockIdx.x * 128 + (threadIdx.x & 31) * 4;
+    const float4* xr = reinterpret_cast<const float4*>(a.x + (size_t)r * kDfH + col);
+    const float4 prev = r ? *(xr - kDfH / 4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 y = gl_df_conv4(*xr, prev, a.coef, a.base, r, col, 0);
+    #pragma unroll
+    for (int i = 0; i < N_ROT; ++i) {
+        const float4 su = gl_load_h4(a.suh[i] + col);
+        float v[4] = {y.x * su.x, y.y * su.y, y.z * su.z, y.w * su.w};
+        ember::exl3::warp_hadamard_128(v);
+        gl_store_xrot(a.rot[i] + (size_t)r * kDfH, col, v);
+    }
 }
 
-// Sliding-window attention for 8 block rows at a time (called twice for B=16: row_off=0 and row_off=8)
-// to maintain high SM occupancy. Supports both non-causal (bidirectional block, default) and causal.
-// Grid: kDfHeads * kDfAttnSplit = 128 blocks, 256 threads.
+// One head per warp: RMSNorm * w, then half-split RoPE (dim i pairs with i + 64 = the same slot 16 lanes away).
+__device__ __forceinline__ void gl_df_norm_rope(float (&v)[4], const float* __restrict__ w, int pos) {
+    const int lane = threadIdx.x & 31;
+    const float ss = gl_wsum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+    const float s  = rsqrtf(ss * (1.0f / (float)kDfD) + kDfEps);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= s * w[lane * 4 + j];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float peer = __shfl_xor_sync(0xffffffffu, v[j], 16);
+        float sn, cs;
+        sincosf((float)pos * powf(kDfTheta, -(float)((lane & 15) * 4 + j) / 64.0f), &sn, &cs);
+        v[j] = v[j] * cs + (lane >= 16 ? peer : -peer) * sn;
+    }
+}
+
+__device__ __forceinline__ void gl_df_store_h4(half* dst, const float (&v)[4]) {
+    const half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+    *reinterpret_cast<uint2*>(dst) = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+}
+
+// K/V partials of one row and KV head -> norm + RoPE (K only) -> FP16 ring [kDfRing, 8, 128].
+struct GlDfKv {
+    const float *pk, *pv;       // [split, rows, 1024]
+    const half  *svk, *svv;
+    const float *kn;
+    half        *kc, *vc;
+};
+__device__ __forceinline__ void gl_df_put_kv(const GlDfKv& a, int split, int rows, int r, int head, int pos) {
+    const int off = (threadIdx.x & 31) * 4;
+    float v[4];
+    half* at = a.kc + ((size_t)(pos % kDfRing) * kDfKv + head) * kDfD + off;
+    gl_reduce_rot_out(a.pk, a.svk, split, rows, kDfKvDim, r, head * kDfD + off, v);
+    gl_df_norm_rope(v, a.kn, pos);
+    gl_df_store_h4(at, v);
+    gl_reduce_rot_out(a.pv, a.svv, split, rows, kDfKvDim, r, head * kDfD + off, v);
+    gl_df_store_h4(a.vc + (at - a.kc), v);
+}
+
+// Block q/k/v partials -> Q rows + KV ring. Grid: dim3(kDfHeads + kDfKv, kDfB), 32 threads.
+__global__ __launch_bounds__(32)
+void gl_df_qkv_prep_kernel(
+    const float* __restrict__ pq, const half* __restrict__ svq, const float* __restrict__ qn, float* __restrict__ q_out,
+    GlDfKv kv, int split, const int32_t* __restrict__ d_pos) {
+    const int r = blockIdx.y, head = blockIdx.x, pos = *d_pos + r;
+    if (head >= kDfHeads) { gl_df_put_kv(kv, split, kDfB, r, head - kDfHeads, pos); return; }
+    const int col = head * kDfD + (threadIdx.x & 31) * 4;
+    float v[4];
+    gl_reduce_rot_out(pq, svq, split, kDfB, kDfQDim, r, col, v);
+    gl_df_norm_rope(v, qn, pos);
+    *reinterpret_cast<float4*>(q_out + (size_t)r * kDfQDim + col) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
+// Context: fc partials -> RMSNorm * hidden_norm -> rotated k/v inputs of all 5 layers, rot[2 * layer + is_v][M, kDfH].
+// Grid: M, 416 threads.
+struct GlDfCtxRot {
+    const float *part;
+    const half  *svh;
+    int          split, rows;
+    const float *w;
+    const half  *suh[2 * kDfLayers];
+    half        *rot;
+    const int   *valid_rows;
+};
+__global__ __launch_bounds__(kResThreads)
+void gl_df_ctx_rot_kernel(GlDfCtxRot a) {
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (r >= *a.valid_rows) return;
+    auto col = [&](int g) { return (warp * 4 + g) * 128 + lane * 4; };
+    float y[4][4], ss = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        gl_reduce_rot_out(a.part, a.svh, a.split, a.rows, kDfH, r, col(g), y[g]);
+        ss += y[g][0] * y[g][0] + y[g][1] * y[g][1] + y[g][2] * y[g][2] + y[g][3] * y[g][3];
+    }
+    const float s = gl_df_inv_rms(ss);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float4 w = *reinterpret_cast<const float4*>(a.w + col(g));
+        y[g][0] *= s * w.x; y[g][1] *= s * w.y; y[g][2] *= s * w.z; y[g][3] *= s * w.w;
+    }
+    for (int i = 0; i < 2 * kDfLayers; ++i) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 su = gl_load_h4(a.suh[i] + col(g));
+            float v[4] = {y[g][0] * su.x, y[g][1] * su.y, y[g][2] * su.z, y[g][3] * su.w};
+            ember::exl3::warp_hadamard_128(v);
+            gl_store_xrot(a.rot + ((size_t)i * a.rows + r) * kDfH, col(g), v);
+        }
+    }
+}
+
+// Context K/V of all 5 layers -> KV rings. Grid: dim3(kDfKv, M, kDfLayers), 32 threads.
+struct GlDfCtxKv { GlDfKv l[kDfLayers]; };
+__global__ __launch_bounds__(32)
+void gl_df_ctx_store_kernel(GlDfCtxKv a, int split, int rows, const int32_t* __restrict__ d_pos, const int* __restrict__ valid_rows) {
+    const int r = blockIdx.y;
+    if (r < *valid_rows) gl_df_put_kv(a.l[blockIdx.z], split, rows, r, blockIdx.x, *d_pos + r);
+}
+
+// Sliding-window attention, 8 block rows per CTA (both halves of the block in one launch). Supports both
+// non-causal (bidirectional block, default) and causal. Grid: dim3(kDfHeads * kDfAttnSplit, 2), 256 threads.
 __global__ void gl_df_attn8_kernel(
     const float* __restrict__   q,
     const half* __restrict__    kc,
@@ -211,8 +327,8 @@ __global__ void gl_df_attn8_kernel(
     float* __restrict__         part_ml,
     const int32_t* __restrict__ d_pos,
     const int32_t* __restrict__ d_min_pos,
-    int                         row_off,
     bool                        is_causal) {
+    const int row_off = blockIdx.y * 8;
     const int split = blockIdx.x % kDfAttnSplit;
     const int h     = blockIdx.x / kDfAttnSplit;
     const int kh    = h / (kDfHeads / kDfKv);
@@ -235,7 +351,7 @@ __global__ void gl_df_attn8_kernel(
     }
 
     for (int p = lo + split * 8 + warp; p <= last; p += 8 * kDfAttnSplit) {
-        const size_t at = ((size_t)(p & kDfRingMask) * kDfKv + kh) * kDfD;
+        const size_t at = ((size_t)(p % kDfRing) * kDfKv + kh) * kDfD;
         const uint2 kw = reinterpret_cast<const uint2*>(kc + at)[lane];
         const uint2 vw = reinterpret_cast<const uint2*>(vc + at)[lane];
         const float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&kw.x));
@@ -293,29 +409,40 @@ __global__ void gl_df_attn8_kernel(
     }
 }
 
-// Grid: dim3(kDfHeads, kDfB), 128 threads.
-__global__ void gl_df_attn_reduce_kernel(
-    const float* __restrict__ part_o, const float* __restrict__ part_ml, float* __restrict__ y) {
-    const size_t at = ((size_t)blockIdx.y * kDfHeads + blockIdx.x) * kDfAttnSplit;
-    float m = -1e30f, l = 0.0f, a = 0.0f;
+// Merge attention splits and rotate for o_proj: x_rot[r] = H_128(softmax_merge(part_o) * o_suh).
+// Grid: dim3(kDfHeads, kDfB), 32 threads.
+__global__ __launch_bounds__(32)
+void gl_df_attn_merge_rot_kernel(
+    const float* __restrict__ part_o, const float* __restrict__ part_ml, const half* __restrict__ o_suh, half* __restrict__ x_rot) {
+    const int r = blockIdx.y, lane = threadIdx.x & 31, col = blockIdx.x * kDfD + lane * 4;
+    const size_t at = ((size_t)r * kDfHeads + blockIdx.x) * kDfAttnSplit;
+    float m = -1e30f, l = 0.0f;
     #pragma unroll
-    for (int s = 0; s < kDfAttnSplit; ++s) {
+    for (int s = 0; s < kDfAttnSplit; ++s)
         if (part_ml[(at + s) * 2 + 1] > 0.0f) m = fmaxf(m, part_ml[(at + s) * 2]);
-    }
+    float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     #pragma unroll
     for (int s = 0; s < kDfAttnSplit; ++s) {
         const float ls = part_ml[(at + s) * 2 + 1];
         if (ls > 0.0f) {
-            const float f = expf(part_ml[(at + s) * 2] - m);
+            const float  f = expf(part_ml[(at + s) * 2] - m);
+            const float4 p = reinterpret_cast<const float4*>(part_o + (at + s) * kDfD)[lane];
             l += f * ls;
-            a += f * part_o[(at + s) * kDfD + threadIdx.x];
+            o.x += f * p.x; o.y += f * p.y; o.z += f * p.z; o.w += f * p.w;
         }
     }
-    y[((size_t)blockIdx.y * kDfHeads + blockIdx.x) * kDfD + threadIdx.x] = (l > 0.0f) ? (a / l) : 0.0f;
+    const float il = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const float4 su = gl_load_h4(o_suh + col);
+    float v[4] = {o.x * il * su.x, o.y * il * su.y, o.z * il * su.z, o.w * il * su.w};
+    ember::exl3::warp_hadamard_128(v);
+    gl_store_xrot(x_rot + (size_t)r * kDfQDim, col, v);
 }
 
+constexpr int kDfSlots = kDfB - 1; // drafted slots 1..15, stored as rows 0..14 of logits / candidates
+
 // Greedy walk over top-16 candidates of slots 1..15 using rank-256 host-mapped codebooks.
-// cand/val come from gl_topk_merge_kernel (stride kTopKMax=64 per row, top-16 in slots 0..15).
+// cand/val come from gl_topk_merge_kernel (stride kTopKMax per row, row = slot - 1) and hold RAW lm_head outputs:
+// output_multiplier (and the pre-selector softcap, if configured) are monotonic, so they are applied here.
 // Grid: 1, 512 threads (16 warps = 16 candidates evaluated in parallel!).
 __global__ void gl_df_select_kernel(
     const int32_t* __restrict__  cand,
@@ -332,12 +459,10 @@ __global__ void gl_df_select_kernel(
     if (threadIdx.x == 0) prev = toks[0];
     __syncthreads();
     for (int s = 1; s < kDfB; ++s) {
-        if (threadIdx.x < kDfRank) {
-            key[threadIdx.x] = gl_bf16(pred[(size_t)prev * kDfRank + threadIdx.x]) *
-                               hproj[(size_t)s * kDfRank + threadIdx.x];
-        }
-        const int32_t cid = cand[s * kTopKMax + c];
-        const uint4 w = reinterpret_cast<const uint4*>(succ + (size_t)cid * kDfRank)[lane];
+        const uint16_t* pr = pred + (size_t)prev * kDfRank;
+        const uint4 w = reinterpret_cast<const uint4*>(succ + (size_t)cand[(s - 1) * kTopKMax + c] * kDfRank)[lane];
+        if (threadIdx.x < kDfRank)
+            key[threadIdx.x] = gl_bf16(pr[threadIdx.x]) * hproj[(size_t)s * kDfRank + threadIdx.x];
         __syncthreads();
         const uint32_t* wp = &w.x;
         float dot = 0.0f;
@@ -348,9 +473,8 @@ __global__ void gl_df_select_kernel(
         }
         dot = gl_wsum(dot);
         if (lane == 0) {
-            float sc = val[s * kTopKMax + c] + dot;
-            if (softcap_post) sc = kSoftcap * tanhf(sc / kSoftcap);
-            score[c] = sc;
+            const float u = val[(s - 1) * kTopKMax + c] * kOutMult;
+            score[c] = softcap_post ? kSoftcap * tanhf((u + dot) / kSoftcap) : kSoftcap * tanhf(u / kSoftcap) + dot;
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -358,7 +482,7 @@ __global__ void gl_df_select_kernel(
             for (int i = 1; i < kDfTop; ++i) if (score[i] > score[b]) b = i;
             float sum = 0.0f;
             for (int i = 0; i < kDfTop; ++i) sum += expf(score[i] - score[b]);
-            prev = cand[s * kTopKMax + b];
+            prev    = cand[(s - 1) * kTopKMax + b];
             toks[s] = prev;
             prob[s] = 1.0f / sum;
         }
@@ -386,15 +510,16 @@ struct GlimmerDFlash2 {
     uint16_t *h_pred = nullptr, *h_succ = nullptr;
     const uint16_t *d_pred = nullptr, *d_succ = nullptr;
 
-    // Scratch buffers (all sized for kDfB = 16 rows)
-    float *h = nullptr, *x = nullptr, *x2 = nullptr, *coef = nullptr;
-    float *q = nullptr, *k_buf = nullptr, *v_buf = nullptr;
-    float *g_buf = nullptr, *u_buf = nullptr;
-    float *po = nullptr, *pml = nullptr, *hproj = nullptr, *prob = nullptr;
-    float *ctx = nullptr;
-    half  *x_rot = nullptr; // sized max(kDfTapDim, kDfI) * kDfB = 16 * 33280 * 2 = 1.07 MiB
-    // Notice 16 * 33280 = 5 * (16 * 6656), so x_rot can hold up to 5 concurrent [16, 6656] rotated views!
-    int32_t *d_min = nullptr;
+    // Scratch (borrowed from the target's overlay arena, see bind_scratch; nothing here outlives one graph)
+    float *h = nullptr, *x = nullptr, *coef = nullptr, *q = nullptr;
+    float *po = nullptr, *pml = nullptr, *hproj = nullptr;
+    float *part  = nullptr;     // split-K partials of one stage
+    half  *xh    = nullptr;     // x in FP16 MMA layout
+    half  *x_rot = nullptr;     // [2 * kDfLayers * kDfB, kDfH]: ctx k/v inputs of all layers; also fc / qkv / down inputs
+    uint16_t *mask_emb = nullptr; // [kDfH] VRAM copy of the mask token embedding (owned)
+    float    *prob  = nullptr;  // [kDfB] (owned)
+    int32_t  *d_min = nullptr;  // (owned)
+    int       sm_count = 70;
 
     int  min_pos      = 0;
     bool is_causal    = false;
@@ -607,19 +732,10 @@ struct GlimmerDFlash2 {
             }
         }
 
-        const size_t B = kDfB;
-        ready = dev_alloc(h, B * kDfH) && dev_alloc(x, B * kDfH) && dev_alloc(x2, B * kDfH) &&
-                dev_alloc(coef, B * kDfCoef) && dev_alloc(q, B * kDfQDim) &&
-                dev_alloc(k_buf, B * kDfKvDim) && dev_alloc(v_buf, B * kDfKvDim) &&
-                dev_alloc(g_buf, B * kDfI) && dev_alloc(u_buf, B * kDfI) &&
-                dev_alloc(po, B * kDfHeads * kDfAttnSplit * kDfD) &&
-                dev_alloc(pml, B * kDfHeads * kDfAttnSplit * 2) &&
-                dev_alloc(hproj, B * kDfRank) && dev_alloc(prob, B) &&
-                dev_alloc(ctx, B * kDfH) && dev_alloc(x_rot, B * kDfTapDim) &&
-                dev_alloc(d_min, 1);
+        ready = dev_alloc(prob, kDfB) && dev_alloc(d_min, 1) && dev_alloc(mask_emb, kDfH);
 
         std::fprintf(stderr,
-                     "[glimmer-df2] %s: %.2f GiB VRAM (EXL3=%.2f GiB + conv/KV/scratch=%.2f GiB) + 197 MiB host codebooks (causal=%d softcap_post=%d)\n",
+                     "[glimmer-df2] %s: %.2f GiB VRAM (EXL3=%.2f GiB + conv/KV=%.3f GiB, scratch in target overlay) + 197 MiB host codebooks (causal=%d softcap_post=%d)\n",
                      ready ? "READY" : "FAILED",
                      vram / (double)(1ULL << 30),
                      exl3_arena_bytes / (double)(1ULL << 30),
@@ -628,79 +744,132 @@ struct GlimmerDFlash2 {
         return ready;
     }
 
+    // The drafter only has to be fast, not bit-stable across widths: exactly one resident wave per launch.
+    static int df_split(int n_cols, int sms, int max_split = kMaxSplit) { return gl_pick_split(n_cols, sms, max_split, kMmaOcc); }
+
+    static constexpr size_t kDfPart = (size_t)kDfB * std::max({kMaxSplit * (kDfQDim + 2 * kDfKvDim), kMaxSplit * kDfH, 2 * 2 * kDfI,
+                                                               kMaxSplit * 2 * kDfLayers * kDfKvDim});
+
+    // Carve scratch out of `base` (must stay valid and unused by others while a DFlash2 graph runs).
+    bool bind_scratch(float* base, size_t floats, const uint16_t* embd_host, int sms) {
+        sm_count = sms;
+        constexpr size_t B = kDfB;
+        size_t at = 0;
+        auto take = [&](auto*& p, size_t elems) {
+            p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(base + at);
+            at += ((elems * sizeof(*p) + 255) & ~(size_t)255) / sizeof(float);
+        };
+        take(h, B * kDfH); take(x, B * kDfH); take(xh, B * kDfH); take(coef, B * kDfCoef); take(q, B * kDfQDim);
+        take(po, B * kDfHeads * kDfAttnSplit * kDfD); take(pml, B * kDfHeads * kDfAttnSplit * 2);
+        take(hproj, B * kDfRank);
+        take(x_rot, 2 * kDfLayers * B * kDfH); take(part, kDfPart);
+        return at <= floats &&
+               cudaMemcpy(mask_emb, embd_host + (size_t)kDfMask * kDfH, kDfH * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
+    // Single-matrix stage: x_rot -> split-K partials
+    void sub_mul(cudaStream_t st, const Exl3Linear& W, int K) {
+        GlExl3Batch<> b;
+        b.add(W, x_rot, part, K, kDfH, df_split(kDfH, sm_count));
+        launch_gl_exl3_batch<kDfB>(st, b, sm_count);
+    }
+
+    void q8_mul(cudaStream_t st, const DfQ8& W, float* out) {
+        gl_df_q8_mma_kernel<<<W.N / 16, 512, 0, st>>>(W, xh, out);
+    }
+
+    // Inject up to M committed context tokens from target taps [rows, 5 * 6656] into all 5 layers' KV rings.
     template <int M>
-    void exl3_mul(cudaStream_t st, const Exl3Linear& W, const float* in, float* out, int K, int N, const int* d_valid = nullptr) {
-        gl_exl3_rot_in_f16_kernel<<<dim3(K / 128, M), 32, 0, st>>>(in, W.suh, x_rot, K, d_valid);
-        launch_gl_exl3_mma<M>(st, W, x_rot, out, K, N, 1, d_valid);
-    }
+    void record_context(cudaStream_t st, const float* taps, const int32_t* d_pos, const int* valid_rows) {
+        gl_exl3_rot_in_f16_kernel<<<dim3(kDfTapDim / 128, M), 32, 0, st>>>(taps, fc.suh, x_rot, kDfTapDim, valid_rows);
+        GlDfCtxRot c;
+        c.split = df_split(kDfH, sm_count);
+        GlExl3Batch<> bf;
+        bf.add(fc, x_rot, part, kDfTapDim, kDfH, c.split);
+        launch_gl_exl3_batch<M>(st, bf, sm_count);
 
-    void q8_mul(cudaStream_t st, const DfQ8& W, const float* in, float* out, int rows = kDfB) {
-        gl_df_q8_mma_kernel<<<dim3(W.N / 16, (rows + 7) / 8), 256, 0, st>>>(W, in, out);
-    }
-
-    // Inject up to kDfB=16 committed context tokens from target taps [rows, 5 * 6656] into all 5 layers' KV rings.
-    template <int M>
-    void record_context(cudaStream_t st, const float* taps, const int32_t* d_pos, const int* valid_rows = nullptr) {
-        exl3_mul<M>(st, fc, taps, ctx, kDfTapDim, kDfH, valid_rows);
-        gl_df_norm_kernel<<<M, 256, 0, st>>>(ctx, hidden_norm, ctx, valid_rows);
-        half* xr0 = x_rot;
-        half* xr1 = x_rot + (size_t)M * kDfH;
-        float* part = reinterpret_cast<float*>(x_rot + (size_t)2 * M * kDfH); // k/v split-K partials [4, M, 1024]
-        for (int i = 0; i < kDfLayers; ++i) {
-            gl_pair_rot_in_f16_kernel<<<dim3(kDfH / 128, M), 32, 0, st>>>(
-                ctx, L[i].k.suh, L[i].v.suh, xr0, xr1, kDfH, valid_rows);
-            launch_gl_exl3_mma<M>(st, L[i].k, xr0, k_buf, kDfH, kDfKvDim, 4, valid_rows, part);
-            launch_gl_exl3_mma<M>(st, L[i].v, xr1, v_buf, kDfH, kDfKvDim, 4, valid_rows, part);
-            gl_df_store_kv_kernel<<<dim3(kDfKv, M), 64, 0, st>>>(k_buf, v_buf, L[i].kn, L[i].kc, L[i].vc, d_pos, valid_rows);
-        }
-    }
-
-    // Run 5-layer block-16 diffusion forward; leaves final normed hidden rows [16, 6656] in x and selector hproj [16, 256].
-    void record_block(cudaStream_t st, const uint16_t* embd_mapped, const int32_t* toks, const int32_t* d_pos) {
-        constexpr int B = kDfB;
-        gl_df_embed_kernel<<<dim3(kDfH / 256, B), 256, 0, st>>>(embd_mapped, toks, h);
+        const int sp = df_split(2 * kDfLayers * kDfKvDim, sm_count);
+        const size_t n = (size_t)sp * M * kDfKvDim, xn = (size_t)M * kDfH;
+        c.part = part; c.svh = fc.svh; c.rows = M; c.w = hidden_norm; c.rot = x_rot; c.valid_rows = valid_rows;
+        GlExl3Batch<2 * kDfLayers> b;
+        GlDfCtxKv kv;
         for (int i = 0; i < kDfLayers; ++i) {
             const Layer& l = L[i];
-            gl_df_norm_kernel<<<B, 256, 0, st>>>(h, l.n1, x, nullptr);
-            q8_mul(st, l.acoef, x, coef, B);
-            gl_df_conv_kernel<<<dim3(kDfH / 256, B), 256, 0, st>>>(x, coef, l.abase, x2, 0);
-
-            half* xr0 = x_rot;
-            half* xr1 = x_rot + (size_t)B * kDfH;
-            half* xr2 = x_rot + (size_t)2 * B * kDfH;
-            float* part = reinterpret_cast<float*>(x_rot + (size_t)3 * B * kDfH); // k/v split-K partials [4, B, 1024]
-            gl_triple_rot_in_f16_kernel<<<dim3(kDfH / 128, B), 32, 0, st>>>(
-                x2, l.q.suh, l.k.suh, l.v.suh, xr0, xr1, xr2, kDfH, nullptr);
-            launch_gl_exl3_mma<B>(st, l.q, xr0, q,     kDfH, kDfQDim,  1, nullptr);
-            launch_gl_exl3_mma<B>(st, l.k, xr1, k_buf, kDfH, kDfKvDim, 4, nullptr, part);
-            launch_gl_exl3_mma<B>(st, l.v, xr2, v_buf, kDfH, kDfKvDim, 4, nullptr, part);
-
-            gl_df_rope_q_kernel<<<dim3(kDfHeads, B), 64, 0, st>>>(q, l.qn, d_pos);
-            gl_df_store_kv_kernel<<<dim3(kDfKv, B), 64, 0, st>>>(k_buf, v_buf, l.kn, l.kc, l.vc, d_pos, nullptr);
-
-            gl_df_attn8_kernel<<<kDfHeads * kDfAttnSplit, 256, 0, st>>>(q, l.kc, l.vc, po, pml, d_pos, d_min, 0, is_causal);
-            gl_df_attn8_kernel<<<kDfHeads * kDfAttnSplit, 256, 0, st>>>(q, l.kc, l.vc, po, pml, d_pos, d_min, 8, is_causal);
-            gl_df_attn_reduce_kernel<<<dim3(kDfHeads, B), 128, 0, st>>>(po, pml, x2);
-
-            exl3_mul<B>(st, l.o, x2, x, kDfQDim, kDfH);
-            gl_df_conv_kernel<<<dim3(kDfH / 256, B), 256, 0, st>>>(x, coef, l.abase, h, 1);
-
-            gl_df_norm_kernel<<<B, 256, 0, st>>>(h, l.n2, x, nullptr);
-            q8_mul(st, l.mcoef, x, coef, B);
-            gl_df_conv_kernel<<<dim3(kDfH / 256, B), 256, 0, st>>>(x, coef, l.mbase, x2, 0);
-
-            gl_pair_rot_in_f16_kernel<<<dim3(kDfH / 128, B), 32, 0, st>>>(
-                x2, l.gate.suh, l.up.suh, xr0, xr1, kDfH, nullptr);
-            launch_gl_exl3_mma<B>(st, l.gate, xr0, g_buf, kDfH, kDfI, 1, nullptr);
-            launch_gl_exl3_mma<B>(st, l.up,   xr1, u_buf, kDfH, kDfI, 1, nullptr);
-            gl_swiglu_rot_in_f16_kernel<<<dim3(kDfI / 128, B), 32, 0, st>>>(g_buf, u_buf, l.down.suh, x_rot, nullptr);
-            launch_gl_exl3_mma<B>(st, l.down, x_rot, x, kDfI, kDfH, 1, nullptr);
-            gl_df_conv_kernel<<<dim3(kDfH / 256, B), 256, 0, st>>>(x, coef, l.mbase, h, 1);
+            c.suh[2 * i] = l.k.suh; c.suh[2 * i + 1] = l.v.suh;
+            GlDfKv& o = kv.l[i];
+            o.pk = part + 2 * i * n; o.pv = part + (2 * i + 1) * n;
+            o.svk = l.k.svh; o.svv = l.v.svh; o.kn = l.kn; o.kc = l.kc; o.vc = l.vc;
+            b.add(l.k, x_rot + 2 * i * xn,       part + 2 * i * n,       kDfH, kDfKvDim, sp);
+            b.add(l.v, x_rot + (2 * i + 1) * xn, part + (2 * i + 1) * n, kDfH, kDfKvDim, sp);
         }
-        gl_df_norm_kernel<<<B, 256, 0, st>>>(h, norm, x, nullptr);
-        q8_mul(st, hp, x, hproj, B);
+        gl_df_ctx_rot_kernel<<<M, kResThreads, 0, st>>>(c);
+        launch_gl_exl3_batch<M>(st, b, sm_count);
+        gl_df_ctx_store_kernel<<<dim3(kDfKv, M, kDfLayers), 32, 0, st>>>(kv, sp, M, d_pos, valid_rows);
     }
 
+    // Residual update from `sub`'s partials through conv side 1 (nullptr right after embedding), then norm into x / xh.
+    void step(cudaStream_t st, const Exl3Linear* sub, const float* base, const float* w,
+              const half* head_suh = nullptr, half* head_rot = nullptr) {
+        GlDfStep a;
+        a.h = h; a.x = x; a.xh = xh; a.w = w; a.head_suh = head_suh; a.head_rot = head_rot;
+        if (sub) {
+            a.part = part; a.svh = sub->svh; a.coef = coef; a.base = base; a.split = df_split(kDfH, sm_count);
+            gl_df_step_kernel<true><<<kDfB, kResThreads, 0, st>>>(a);
+        } else {
+            gl_df_step_kernel<false><<<kDfB, kResThreads, 0, st>>>(a);
+        }
+    }
+
+    // Run 5-layer block-16 diffusion forward; leaves the lm_head input of slots 1..15 (rotated by head_suh) in
+    // head_rot [15, 6656] and the selector projection in hproj [16, 256].
+    void record_block(cudaStream_t st, const uint16_t* embd_mapped, const int32_t* toks, const int32_t* d_pos,
+                      const half* head_suh, half* head_rot) {
+        constexpr int B = kDfB;
+        const size_t xn = (size_t)B * kDfH;
+        const int sq = df_split(kDfQDim + 2 * kDfKvDim, sm_count), sg = df_split(2 * kDfI, sm_count, 2);
+        float* pk = part + (size_t)sq * B * kDfQDim;
+        float* pv = pk + (size_t)sq * B * kDfKvDim;
+        float* pu = part + (size_t)sg * B * kDfI;
+
+        gl_df_embed_kernel<<<dim3(kDfH / 256, B), 256, 0, st>>>(embd_mapped, mask_emb, toks, h);
+        const Exl3Linear* prev = nullptr;
+        const float* prev_base = nullptr;
+        for (int i = 0; i < kDfLayers; ++i) {
+            const Layer& l = L[i];
+            step(st, prev, prev_base, l.n1);
+            q8_mul(st, l.acoef, coef);
+            gl_df_conv_rot_kernel<3><<<dim3(kDfH / 128, B), 32, 0, st>>>(
+                GlDfConvRot<3>{x, coef, l.abase, {l.q.suh, l.k.suh, l.v.suh}, {x_rot, x_rot + xn, x_rot + 2 * xn}});
+            GlExl3Batch<> bq;
+            bq.add(l.q, x_rot,          part, kDfH, kDfQDim,  sq);
+            bq.add(l.k, x_rot + xn,     pk,   kDfH, kDfKvDim, sq);
+            bq.add(l.v, x_rot + 2 * xn, pv,   kDfH, kDfKvDim, sq);
+            launch_gl_exl3_batch<B>(st, bq, sm_count);
+            gl_df_qkv_prep_kernel<<<dim3(kDfHeads + kDfKv, B), 32, 0, st>>>(
+                part, l.q.svh, l.qn, q, GlDfKv{pk, pv, l.k.svh, l.v.svh, l.kn, l.kc, l.vc}, sq, d_pos);
+            gl_df_attn8_kernel<<<dim3(kDfHeads * kDfAttnSplit, 2), 256, 0, st>>>(q, l.kc, l.vc, po, pml, d_pos, d_min, is_causal);
+            gl_df_attn_merge_rot_kernel<<<dim3(kDfHeads, B), 32, 0, st>>>(po, pml, l.o.suh, x_rot);
+            sub_mul(st, l.o, kDfQDim);
+
+            step(st, &l.o, l.abase, l.n2);
+            q8_mul(st, l.mcoef, coef);
+            gl_df_conv_rot_kernel<2><<<dim3(kDfH / 128, B), 32, 0, st>>>(
+                GlDfConvRot<2>{x, coef, l.mbase, {l.gate.suh, l.up.suh}, {x_rot, x_rot + xn}});
+            GlExl3Batch<> bm;
+            bm.add(l.gate, x_rot,      part, kDfH, kDfI, sg);
+            bm.add(l.up,   x_rot + xn, pu,   kDfH, kDfI, sg);
+            launch_gl_exl3_batch<B>(st, bm, sm_count);
+            gl_swiglu_part_rot_kernel<<<dim3(kDfI / 128, B), 32, 0, st>>>(
+                part, pu, l.gate.svh, l.up.svh, l.down.suh, x_rot, sg, B);
+            sub_mul(st, l.down, kDfI);
+            prev = &l.down;
+            prev_base = l.mbase;
+        }
+        step(st, prev, prev_base, norm, head_suh, head_rot);
+        q8_mul(st, hp, hproj);
+    }
+
+    // cand/val: raw top-16 of slots 1..15 (rows 0..14)
     void record_select(cudaStream_t st, const int32_t* cand, const float* val, int32_t* toks) {
         gl_df_select_kernel<<<1, 512, 0, st>>>(cand, val, hproj, d_pred, d_succ, toks, prob, softcap_post);
     }
