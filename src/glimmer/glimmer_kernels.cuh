@@ -9,7 +9,7 @@
 //   - Attention output gate: attn_out *= sigmoid(gate_proj(x_norm)) before o_proj
 //   - Output logits: 20.0 * tanh((logits * 0.19611613513818404) / 20.0)
 //   - Supports ALL EXL3 bit-widths {2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0} in both
-//     M=1..16 FP16 Tensor Core verify/decode AND W=256 INT8 m16n8k32 wide prefill!
+//     M=1..16 FP16 Tensor Core verify/decode AND W=256 INT8 m16n8k32 wide prefill
 
 #include "../exl3/exl3_kernels.cuh"
 
@@ -45,8 +45,8 @@ constexpr float kRopeTheta   = 500000.0f;
 constexpr float kOutMult     = 0.19611613513818404f;
 constexpr float kSoftcap     = 20.0f;
 
-constexpr int   kWideM       = 256;                 // 4 full 64-token INT8 MMA tiles
-constexpr int   kWideTok     = 64;
+constexpr int   kWideM       = 256;                 // prefill chunk
+constexpr int   kWideTok     = 128;                 // prefill tokens per weight read
 constexpr int   kQSeg        = 512;
 constexpr int   kSampleTiles = 198;                 // ceil(202048 / 1024) = 198
 constexpr int   kTopKMax     = 64;                  // Native GPU top-64 (Glimmer default top_k=64!)
@@ -170,88 +170,6 @@ __global__ void gl_embed_norm_kernel(
     #pragma unroll
     for (int i = 0; i < 26; ++i) {
         out[i * 256 + tid] = v[i] * inv;
-    }
-}
-
-// =============================================================================
-// 2. RMSNorm (Centered 1+w or Standard w) & Fused Post-Norm + Residual Add
-//    Grid: M blocks, 256 threads (26 elems/thread -> 6656 exact!).
-// =============================================================================
-template <bool CENTERED>
-__global__ void gl_rms_norm_kernel(
-    const float* __restrict__    x,
-    const uint16_t* __restrict__ w,
-    float* __restrict__          y,
-    float                        eps,
-    const int* __restrict__      valid_rows) {
-    const int m = blockIdx.x;
-    if (valid_rows && m >= *valid_rows) return;
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const float* xr = x + (size_t)m * kH;
-    float* yr       = y + (size_t)m * kH;
-
-    float v[26];
-    float sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 26; ++i) {
-        const int c = i * 256 + tid;
-        v[i] = xr[c];
-        sq += v[i] * v[i];
-    }
-    sq = gl_wsum(sq);
-    __shared__ float sw[8];
-    if (lane == 0) sw[warp] = sq;
-    __syncthreads();
-    float tot = 0.0f;
-    #pragma unroll
-    for (int wi = 0; wi < 8; ++wi) tot += sw[wi];
-    const float inv = rsqrtf(tot * (1.0f / (float)kH) + eps);
-    #pragma unroll
-    for (int i = 0; i < 26; ++i) {
-        const int c = i * 256 + tid;
-        const float gw = gl_bf16(__ldg(w + c));
-        yr[c] = v[i] * inv * (CENTERED ? (1.0f + gw) : gw);
-    }
-}
-
-// Fused: residual[m] += CenteredRMSNorm(sub_out[m], post_w, eps=1e-8)
-// Saves 104 launches per pass! Grid: M blocks, 256 threads.
-__global__ void gl_post_norm_res_add_kernel(
-    const float* __restrict__    sub_out,
-    const uint16_t* __restrict__ post_w,
-    float* __restrict__          residual,
-    const int* __restrict__      valid_rows) {
-    const int m = blockIdx.x;
-    if (valid_rows && m >= *valid_rows) return;
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const float* sr = sub_out  + (size_t)m * kH;
-    float* rr       = residual + (size_t)m * kH;
-
-    float v[26];
-    float sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 26; ++i) {
-        const int c = i * 256 + tid;
-        v[i] = sr[c];
-        sq += v[i] * v[i];
-    }
-    sq = gl_wsum(sq);
-    __shared__ float sw[8];
-    if (lane == 0) sw[warp] = sq;
-    __syncthreads();
-    float tot = 0.0f;
-    #pragma unroll
-    for (int wi = 0; wi < 8; ++wi) tot += sw[wi];
-    const float inv = rsqrtf(tot * (1.0f / (float)kH) + kPostNormEps);
-    #pragma unroll
-    for (int i = 0; i < 26; ++i) {
-        const int c = i * 256 + tid;
-        const float gw = 1.0f + gl_bf16(__ldg(post_w + c));
-        rr[c] += v[i] * inv * gw;
     }
 }
 
@@ -567,6 +485,41 @@ inline void launch_gl_exl3_mma(
     #undef GL_EXL3_CASE
 }
 
+// INT8 activations for the wide prefill GEMM: one scale per 512 values (kQSeg) of a rotated row. A chunk of 32 bytes is
+// permuted so that one lane reads its m16n8k32 B operands with a single 8-byte load:
+//   lane (mod 4) = t, tile = 0/1  ->  word t * 2 + tile = {k = 2t, 2t+1, 2t+8, 2t+9} of that 16-wide tile.
+__device__ __forceinline__ void gl_put_q8(int8_t* row, int k, const float (&v)[4], float inv) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int in = (k & 15) + 2 * i, tile = (k >> 4) & 1;
+        const int at = (k & ~31) + ((((in & 7) >> 1) * 2 + tile) << 2) + ((in >> 3) << 1);
+        const int lo = __float2int_rn(v[2 * i] * inv), hi = __float2int_rn(v[2 * i + 1] * inv);
+        *reinterpret_cast<uint16_t*>(row + at) = (uint16_t)((lo & 255) | ((hi & 255) << 8));
+    }
+}
+
+// Scale table of one rotated input, [2 * segs + 1][kWideM]: scale[seg], ratio[seg] = scale[seg - 1] / scale[seg], row scale.
+// The GEMM keeps ONE int32 accumulator and re-expresses it in the next segment's unit with `ratio`. Scales are floored at
+// 1/16 of the row maximum, which bounds that growth and costs nothing next to the row's largest rounding error.
+constexpr float kQ8Floor = 1.0f / 16.0f;
+__device__ __forceinline__ float gl_q8_scale(float seg_max, float row_max) {
+    return row_max > 1e-20f ? fmaxf(seg_max, row_max * kQ8Floor) * (1.0f / 127.0f) : 1.0f;
+}
+__device__ __forceinline__ void gl_put_q8_scales(float* xs, int segs, int m, int seg, const float* seg_max, float row_max) {
+    const float s = gl_q8_scale(seg_max[seg], row_max);
+    xs[(size_t)seg * kWideM + m] = s;
+    xs[(size_t)(segs + seg) * kWideM + m] = seg > 0 ? gl_q8_scale(seg_max[seg - 1], row_max) / s : 1.0f;
+    if (seg == 0) xs[(size_t)2 * segs * kWideM + m] = row_max > 1e-20f ? row_max * (1.0f / 127.0f) : 1.0f;
+}
+__device__ __forceinline__ float gl_wmax(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float gl_amax4(const float (&v)[4]) {
+    return fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+}
+
 // -----------------------------------------------------------------------------
 // 4b. Fused epilogues: consume raw split-K partials and emit the next projection's rotated input directly
 // -----------------------------------------------------------------------------
@@ -589,14 +542,18 @@ struct GlResidualStep {
     float           pre_bias  = 1.0f;    // 1 = centered (1 + w), 0 = standard (w)
     const half*     suh[4]    = {};
     half*           rot[4]    = {};
+    int8_t*         xq[4]     = {};      // Q8: [kWideM, kH] and its scale table, instead of rot
+    float*          xs[4]     = {};
+    const int*      valid_rows = nullptr;
 };
 
 constexpr int kResThreads = 416;
 
-template <int N_ROT, bool HAS_SUB>
+template <int N_ROT, bool HAS_SUB, bool Q8 = false>
 __global__ __launch_bounds__(kResThreads)
 void gl_residual_step_kernel(GlResidualStep a) {
     const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (a.valid_rows && m >= *a.valid_rows) return;
     __shared__ float sq[2][13];
     auto inv_rms = [&](float s, int slot, float eps) {
         s = gl_wsum(s);
@@ -652,14 +609,39 @@ void gl_residual_step_kernel(GlResidualStep a) {
         h[g].z *= inv * (a.pre_bias + pre[g].z);
         h[g].w *= inv * (a.pre_bias + pre[g].w);
     }
-    #pragma unroll
-    for (int i = 0; i < N_ROT; ++i) {
+    if constexpr (Q8) {
+        __shared__ float sm[N_ROT][13];
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const float4 su = gl_load_h4(a.suh[i] + col(g));
-            float v[4] = {h[g].x * su.x, h[g].y * su.y, h[g].z * su.z, h[g].w * su.w};
-            ember::exl3::warp_hadamard_128(v);
-            gl_store_xrot(a.rot[i] + (size_t)m * kH, col(g), v);
+        for (int i = 0; i < N_ROT; ++i) {
+            float v[4][4], mx = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const float4 su = gl_load_h4(a.suh[i] + col(g));
+                v[g][0] = h[g].x * su.x; v[g][1] = h[g].y * su.y; v[g][2] = h[g].z * su.z; v[g][3] = h[g].w * su.w;
+                ember::exl3::warp_hadamard_128(v[g]);
+                mx = fmaxf(mx, gl_amax4(v[g]));
+            }
+            mx = gl_wmax(mx);
+            if (lane == 0) sm[i][warp] = mx;
+            __syncthreads();
+            float rm = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 13; ++w) rm = fmaxf(rm, sm[i][w]);
+            const float iq = 1.0f / gl_q8_scale(mx, rm);
+            if (lane == 0) gl_put_q8_scales(a.xs[i], 13, m, warp, sm[i], rm);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) gl_put_q8(a.xq[i] + (size_t)m * kH, col(g), v[g], iq);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < N_ROT; ++i) {
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const float4 su = gl_load_h4(a.suh[i] + col(g));
+                float v[4] = {h[g].x * su.x, h[g].y * su.y, h[g].z * su.z, h[g].w * su.w};
+                ember::exl3::warp_hadamard_128(v);
+                gl_store_xrot(a.rot[i] + (size_t)m * kH, col(g), v);
+            }
         }
     }
 }
@@ -673,10 +655,11 @@ struct GlQkvPrep {
     int          split, rows;
     float       *q_out;              // [rows, 4096]
     half        *swa_k, *swa_v;      // [ring, 2, 128]
-    int          ring_mask;
+    int          ring;
     uint32_t    *full_kq, *full_vq;  // [max_seq, 2, 16]
     half        *full_ks, *full_vs;  // [max_seq, 2, 4]
     const int   *d_pos;
+    const int   *valid_rows;         // wide prefill only
 };
 
 // 128 floats (4 per lane) -> 16 u32 of nibbles + 4 half scales, one scale per 32 dims (8 lanes).
@@ -699,6 +682,7 @@ template <bool FULL>
 __global__ __launch_bounds__(32)
 void gl_qkv_prep_kernel(GlQkvPrep a) {
     const int m = blockIdx.y, blk = blockIdx.x, lane = threadIdx.x & 31;
+    if (a.valid_rows && m >= *a.valid_rows) return;
     const int pos  = *a.d_pos + m;
     const bool isq = blk < kHeads;
     const int head = isq ? blk : blk - kHeads;
@@ -732,7 +716,7 @@ void gl_qkv_prep_kernel(GlQkvPrep a) {
         gl_warp_pack_q4(v, a.full_kq + at * 16, a.full_ks + at * 4);
         gl_warp_pack_q4(w, a.full_vq + at * 16, a.full_vs + at * 4);
     } else {
-        const size_t at = ((size_t)(pos & a.ring_mask) * kKvHeads + head) * kHeadDim + lane * 4;
+        const size_t at = ((size_t)(pos % a.ring) * kKvHeads + head) * kHeadDim + lane * 4;
         const half2 k0 = __floats2half2_rn(v[0], v[1]), k1 = __floats2half2_rn(v[2], v[3]);
         const half2 v0 = __floats2half2_rn(w[0], w[1]), v1 = __floats2half2_rn(w[2], w[3]);
         *reinterpret_cast<uint2*>(a.swa_k + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&k0), *reinterpret_cast<const uint32_t*>(&k1));
@@ -807,240 +791,330 @@ void gl_swiglu_part_rot_kernel(
 }
 
 // =============================================================================
-// 5. Wide Batched INT8 Tensor-Core EXL3 Prefill (m16n8k32, TOK=64, W<=256)
-//    Input activations rotated via H_128 and quantized to INT8 per 512-dim segment.
+// 5. Wide Batched INT8 Tensor-Core EXL3 Prefill (m16n8k32, kWideM = 256 rows per graph)
+//    Same shape as the decode path: every GEMM writes raw partials, the consumer reduces, rotates and quantizes them.
 //    Note: K=6656 (13*512), K=19968 (39*512), K=4096 (8*512) are ALL exact multiples of 512!
 // =============================================================================
-__device__ __forceinline__ void gl_store_q8_512(const float (&v)[4], int warp, int lane, int8_t* dst, float* sc) {
-    __shared__ float wm[4];
-    float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+
+// Attention partials * sigmoid(gate) -> o_proj input. One row per block, one 512-wide segment per warp. Grid: kWideM, 256 threads.
+__global__ __launch_bounds__(256)
+void gl_attn_merge_gate_rot_q8_kernel(
+    const float* __restrict__ part_o, const float* __restrict__ part_ml, const float* __restrict__ gate_part,
+    const half* __restrict__ gate_svh, const half* __restrict__ o_suh,
+    int8_t* __restrict__ xq, float* __restrict__ xs, int attn_splits, int split, const int* __restrict__ valid_rows) {
+    const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (m >= *valid_rows) return;
+    __shared__ float sm[8];
+    float v[4][4], mx = 0.0f;
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    if (lane == 0) wm[warp] = mx;
-    __syncthreads();
-    mx = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
-    const float s = mx > 1e-12f ? mx / 127.0f : 0.0f;
-    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-    if (warp == 0 && lane == 0) *sc = s;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int k = warp * 128 + lane * 4 + i, in = k & 15;
-        dst[(k & ~15) + ((in & 7) >> 1) * 4 + (in & 1) + ((in >> 3) << 1)] = (int8_t)__float2int_rn(v[i] * inv);
-    }
-}
-
-// Grid: dim3(K / 512, M), 128 threads.
-__global__ void gl_rot_in_q8_kernel(
-    const float* __restrict__ x, const half* __restrict__ suh,
-    int8_t* __restrict__ q, float* __restrict__ sc, int K, const int* __restrict__ valid_rows) {
-    const int m = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (valid_rows && m >= *valid_rows) return;
-    const int base = blockIdx.x * kQSeg + warp * 128 + lane * 4;
-    const float4 a = *reinterpret_cast<const float4*>(x + (size_t)m * K + base);
-    const float4 s = gl_load_h4(suh + base);
-    float v[4] = {a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w};
-    ember::exl3::warp_hadamard_128(v);
-    gl_store_q8_512(v, warp, lane, q + (size_t)m * K + blockIdx.x * kQSeg, sc + (size_t)m * (K / kQSeg) + blockIdx.x);
-}
-
-// Fused attn_out * sigmoid(gate) + suh + H_128 -> INT8. Grid: dim3(4096/512 = 8, M), 128 threads.
-__global__ void gl_attn_gate_rot_in_q8_kernel(
-    const float* __restrict__ attn_out, const float* __restrict__ gate_raw, const half* __restrict__ o_suh,
-    int8_t* __restrict__ q, float* __restrict__ sc, const int* __restrict__ valid_rows) {
-    const int m = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (valid_rows && m >= *valid_rows) return;
-    const int base = blockIdx.x * kQSeg + warp * 128 + lane * 4;
-    const float4 a = *reinterpret_cast<const float4*>(attn_out + (size_t)m * kQDim + base);
-    const float4 g = *reinterpret_cast<const float4*>(gate_raw + (size_t)m * kQDim + base);
-    const float4 s = gl_load_h4(o_suh + base);
-    float v[4] = {
-        (a.x / (1.0f + expf(-g.x))) * s.x,
-        (a.y / (1.0f + expf(-g.y))) * s.y,
-        (a.z / (1.0f + expf(-g.z))) * s.z,
-        (a.w / (1.0f + expf(-g.w))) * s.w,
-    };
-    ember::exl3::warp_hadamard_128(v);
-    gl_store_q8_512(v, warp, lane, q + (size_t)m * kQDim + blockIdx.x * kQSeg, sc + (size_t)m * (kQDim / kQSeg) + blockIdx.x);
-}
-
-// Fused silu(gate) * up + suh + H_128 -> INT8. Grid: dim3(19968/512 = 39, M), 128 threads.
-__global__ void gl_swiglu_rot_in_q8_kernel(
-    const float* __restrict__ gate_m, const float* __restrict__ up_m, const half* __restrict__ down_suh,
-    int8_t* __restrict__ q, float* __restrict__ sc, const int* __restrict__ valid_rows) {
-    const int m = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (valid_rows && m >= *valid_rows) return;
-    const int base = blockIdx.x * kQSeg + warp * 128 + lane * 4;
-    const float4 g = *reinterpret_cast<const float4*>(gate_m + (size_t)m * kI + base);
-    const float4 u = *reinterpret_cast<const float4*>(up_m   + (size_t)m * kI + base);
-    const float4 s = gl_load_h4(down_suh + base);
-    float v[4] = {
-        (g.x / (1.0f + expf(-g.x))) * u.x * s.x,
-        (g.y / (1.0f + expf(-g.y))) * u.y * s.y,
-        (g.z / (1.0f + expf(-g.z))) * u.z * s.z,
-        (g.w / (1.0f + expf(-g.w))) * u.w * s.w,
-    };
-    ember::exl3::warp_hadamard_128(v);
-    gl_store_q8_512(v, warp, lane, q + (size_t)m * kI + blockIdx.x * kQSeg, sc + (size_t)m * (kI / kQSeg) + blockIdx.x);
-}
-
-// Dense EXL3 INT8 Tensor Core GEMM (m16n8k32), TOK=64 tokens per CTA, fused H_128 + svh output!
-// Grid: dim3(N / 128, 1, (rows + 63) / 64), 256 threads.
-// OCC = CTAs per SM: 2 is fastest per block, 3 (some spilling) wins once a launch needs more than 2 per SM.
-template <int K_BITS, bool HALF, int OCC, int TOK = kWideTok>
-__global__ __launch_bounds__(256, OCC)
-void gl_exl3_wide_q8_kernel(
-    const int8_t* __restrict__   xq,
-    const float* __restrict__    xs,
-    const uint32_t* __restrict__ trellis,
-    const half* __restrict__     svh,
-    float* __restrict__          y_out,
-    int                          K_dim,
-    int                          N_dim,
-    const int* __restrict__      valid_rows) {
-    using namespace ember::exl3;
-    const int tok0 = blockIdx.z * TOK;
-    const int rows = *valid_rows;
-    if (tok0 >= rows) return;
-
-    __shared__ uint32_t sx[2][TOK][8];
-    __shared__ float    sy[8][128];
-
-    constexpr int tile_u32 = K_BITS * 8 + (HALF ? 4 : 0);
-    constexpr int NT  = TOK / 8;
-    constexpr int PER = TOK / 32;
-    using Win = Q4wWindow<K_BITS, HALF>;
-    constexpr int NW = Win::NW;
-
-    const int tid   = threadIdx.x;
-    const int warp  = tid >> 5;
-    const int lane  = tid & 31;
-    const int group = lane >> 2;
-    const int tid4  = lane & 3;
-    const int xk    = tid & 7;
-    const int pairs = K_dim >> 5;
-    const int segs  = K_dim / kQSeg;
-    const int tiles_n = N_dim >> 4;
-    const int tn      = blockIdx.x * 8 + warp;
-    const size_t stride = (size_t)tiles_n * tile_u32;
-    const uint32_t* g = trellis + (size_t)tn * tile_u32;
-    const uint32_t* const g_end = g + (size_t)(K_dim >> 4) * stride;
-
-    const uint32_t* xr[PER];
-    uint32_t px[PER];
-    #pragma unroll
-    for (int i = 0; i < PER; ++i) {
-        const int r = tok0 + (tid >> 3) + i * 32;
-        xr[i] = (r < rows) ? (reinterpret_cast<const uint32_t*>(xq + (size_t)r * K_dim) + xk) : nullptr;
-        sx[0][(tid >> 3) + i * 32][xk] = xr[i] ? __ldg(xr[i]) : 0u;
-        px[i] = xr[i] ? __ldg(xr[i] + 8) : 0u;
-    }
-
-    int rs[NT][2];
-    #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        const int r0 = tok0 + t * 8 + tid4 * 2;
-        rs[t][0] = (r0 < rows) ? r0 : -1;
-        rs[t][1] = (r0 + 1 < rows) ? (r0 + 1) : -1;
-    }
-
-    float f[NT][4] = {};
-    int   c[NT][4] = {};
-    const Win win(lane);
-    uint32_t w0[NW], w1[NW];
-    #pragma unroll
-    for (int i = 0; i < NW; ++i) w0[i] = __ldg(g + win.at[i]);
-    g += stride;
-    #pragma unroll
-    for (int i = 0; i < NW; ++i) w1[i] = (g < g_end) ? __ldg(g + win.at[i]) : 0u;
-    g += stride;
-
-    auto next_s8 = [&](uint32_t& lo, uint32_t& hi) {
-        uint32_t cur[NW];
-        #pragma unroll
-        for (int i = 0; i < NW; ++i) { cur[i] = w0[i]; w0[i] = w1[i]; }
-        if (g < g_end) {
-            #pragma unroll
-            for (int i = 0; i < NW; ++i) w1[i] = __ldg(g + win.at[i]);
+    for (int g = 0; g < 4; ++g) {
+        const int h = warp * 4 + g, col = h * kHeadDim + lane * 4;
+        const size_t base = ((size_t)m * kHeads + h) * attn_splits;
+        float top = -1e30f, l = 0.0f;
+        for (int s = 0; s < attn_splits; ++s) {
+            const float2 ml = *reinterpret_cast<const float2*>(part_ml + (base + s) * 2);
+            if (ml.y > 0.0f) top = fmaxf(top, ml.x);
         }
-        g += stride;
-        win.decode_s8(cur, lo, hi);
-    };
-
-    __syncthreads();
-    for (int s = 0; s < segs; ++s) {
-        for (int k = s * (kQSeg / 32); k < (s + 1) * (kQSeg / 32); ++k) {
-            const int cur = k & 1;
-            if (k + 1 < pairs) {
-                #pragma unroll
-                for (int i = 0; i < PER; ++i) {
-                    sx[cur ^ 1][(tid >> 3) + i * 32][xk] = px[i];
-                    if (k + 2 < pairs && xr[i]) px[i] = __ldg(xr[i] + (k + 2) * 8);
-                }
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = 0; s < attn_splits; ++s) {
+            const float2 ml = *reinterpret_cast<const float2*>(part_ml + (base + s) * 2);
+            if (ml.y > 0.0f) {
+                const float4 p = reinterpret_cast<const float4*>(part_o + (base + s) * kHeadDim)[lane];
+                const float f = expf(ml.x - top);
+                l += f * ml.y;
+                o.x += f * p.x; o.y += f * p.y; o.z += f * p.z; o.w += f * p.w;
             }
-            uint32_t a0, a1, a2, a3;
-            next_s8(a0, a1);
-            next_s8(a2, a3);
-            #pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                gl_mma_m16n8k32_s8(c[t], a0, a1, a2, a3,
-                                   sx[cur][t * 8 + group][tid4], sx[cur][t * 8 + group][tid4 + 4]);
-            }
-            __syncthreads();
         }
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const float s0 = (rs[t][0] >= 0) ? (xs[(size_t)rs[t][0] * segs + s] * kCb8Scale) : 0.0f;
-            const float s1 = (rs[t][1] >= 0) ? (xs[(size_t)rs[t][1] * segs + s] * kCb8Scale) : 0.0f;
-            f[t][0] += (float)c[t][0] * s0; f[t][1] += (float)c[t][1] * s1;
-            f[t][2] += (float)c[t][2] * s0; f[t][3] += (float)c[t][3] * s1;
-            c[t][0] = c[t][1] = c[t][2] = c[t][3] = 0;
-        }
+        const float il = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float gt[4];
+        gl_reduce_rot_out(gate_part, gate_svh, split, kWideM, kQDim, m, col, gt);
+        const float4 su = gl_load_h4(o_suh + col);
+        v[g][0] = o.x * il / (1.0f + expf(-gt[0])) * su.x;
+        v[g][1] = o.y * il / (1.0f + expf(-gt[1])) * su.y;
+        v[g][2] = o.z * il / (1.0f + expf(-gt[2])) * su.z;
+        v[g][3] = o.w * il / (1.0f + expf(-gt[3])) * su.w;
+        ember::exl3::warp_hadamard_128(v[g]);
+        mx = fmaxf(mx, gl_amax4(v[g]));
     }
+    mx = gl_wmax(mx);
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    float rm = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) rm = fmaxf(rm, sm[w]);
+    const float iq = 1.0f / gl_q8_scale(mx, rm);
+    if (lane == 0) gl_put_q8_scales(xs, 8, m, warp, sm, rm);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) gl_put_q8(xq + (size_t)m * kQDim, (warp * 4 + g) * 128 + lane * 4, v[g], iq);
+}
 
-    const int c0  = warp * 16 + group;
-    const int m0  = tid4 * 2;
-    const int col = blockIdx.x * 128 + lane * 4;
+// H_128(row of half partials) * svh * row scale (gate / up partials are stored in units of their input's row scale)
+__device__ __forceinline__ void gl_rot_out_h(const half* part, const half* svh, float unit, int col, float (&v)[4]) {
+    const float4 a = gl_load_h4(part + col);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    ember::exl3::warp_hadamard_128(v);
     const float4 sc = gl_load_h4(svh + col);
-    #pragma unroll 1
-    for (int t = 0; t < NT; ++t) {
-        sy[m0][c0]     = f[t][0]; sy[m0 + 1][c0]     = f[t][1];
-        sy[m0][c0 + 8] = f[t][2]; sy[m0 + 1][c0 + 8] = f[t][3];
-        __syncthreads();
-        const int m = tok0 + t * 8 + warp;
-        if (m < rows) {
-            float v[4] = {sy[warp][lane * 4 + 0], sy[warp][lane * 4 + 1],
-                          sy[warp][lane * 4 + 2], sy[warp][lane * 4 + 3]};
-            warp_hadamard_128(v);
-            *reinterpret_cast<float4*>(y_out + (size_t)m * N_dim + col) =
-                make_float4(v[0] * sc.x, v[1] * sc.y, v[2] * sc.z, v[3] * sc.w);
+    v[0] *= sc.x * unit; v[1] *= sc.y * unit; v[2] *= sc.z * unit; v[3] *= sc.w * unit;
+}
+
+// silu(gate) * up -> down_proj input. One row per block, three segments per warp. Grid: kWideM, 416 threads.
+__global__ __launch_bounds__(kResThreads)
+void gl_swiglu_rot_q8_kernel(
+    const half* __restrict__ gate_part, const half* __restrict__ up_part,
+    const float* __restrict__ gate_unit, const float* __restrict__ up_unit, // [kWideM] row scales
+    const half* __restrict__ gate_svh, const half* __restrict__ up_svh, const half* __restrict__ down_suh,
+    int8_t* __restrict__ xq, float* __restrict__ xs, const int* __restrict__ valid_rows) {
+    const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (m >= *valid_rows) return;
+    __shared__ float sm[39];
+    const float gu = gate_unit[m], uu = up_unit[m];
+    const size_t row = (size_t)m * kI;
+    float v[3][4][4], mx[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        mx[i] = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int col = ((warp * 3 + i) * 4 + g) * 128 + lane * 4;
+            float gt[4], (&u)[4] = v[i][g];
+            gl_rot_out_h(gate_part + row, gate_svh, gu, col, gt);
+            gl_rot_out_h(up_part + row,   up_svh,   uu, col, u);
+            const float4 su = gl_load_h4(down_suh + col);
+            u[0] *= gt[0] / (1.0f + expf(-gt[0])) * su.x;
+            u[1] *= gt[1] / (1.0f + expf(-gt[1])) * su.y;
+            u[2] *= gt[2] / (1.0f + expf(-gt[2])) * su.z;
+            u[3] *= gt[3] / (1.0f + expf(-gt[3])) * su.w;
+            ember::exl3::warp_hadamard_128(u);
+            mx[i] = fmaxf(mx[i], gl_amax4(u));
         }
-        __syncthreads();
+        mx[i] = gl_wmax(mx[i]);
+        if (lane == 0) sm[warp * 3 + i] = mx[i];
+    }
+    __syncthreads();
+    float rm = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 39; ++w) rm = fmaxf(rm, sm[w]);
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int seg = warp * 3 + i;
+        const float iq = 1.0f / gl_q8_scale(mx[i], rm);
+        if (lane == 0) gl_put_q8_scales(xs, 39, m, seg, sm, rm);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) gl_put_q8(xq + row, (seg * 4 + g) * 128 + lane * 4, v[i][g], iq);
     }
 }
 
-inline void launch_gl_exl3_wide_q8(
-    cudaStream_t st, const Exl3Linear& W, const int8_t* xq, const float* xs, float* y_out,
-    int K_dim, int N_dim, int max_rows, int sm_count, const int* d_valid) {
-    dim3 grid(N_dim / 128, 1, (max_rows + kWideTok - 1) / kWideTok);
-    const bool dense = (int)(grid.x * grid.z) > 2 * sm_count;
-    #define GL_WIDE_CASE(W16, KB, HLF) \
-        case W16: \
-            if (dense) gl_exl3_wide_q8_kernel<KB, HLF, 3><<<grid, 256, 0, st>>>(xq, xs, W.trellis, W.svh, y_out, K_dim, N_dim, d_valid); \
-            else       gl_exl3_wide_q8_kernel<KB, HLF, 2><<<grid, 256, 0, st>>>(xq, xs, W.trellis, W.svh, y_out, K_dim, N_dim, d_valid); \
-            break;
-    switch (W.w16) {
-        GL_WIDE_CASE(40,  2, true)
-        GL_WIDE_CASE(48,  3, false)
-        GL_WIDE_CASE(56,  3, true)
-        GL_WIDE_CASE(64,  4, false)
-        GL_WIDE_CASE(72,  4, true)
-        GL_WIDE_CASE(80,  5, false)
-        GL_WIDE_CASE(96,  6, false)
-        GL_WIDE_CASE(112, 7, false)
-        GL_WIDE_CASE(128, 8, false)
-        default: break;
+// Residual stream -> rotated INT8 input without a norm (DFlash-2 fc reads the raw taps). Grid: kWideM, 416 threads.
+__global__ __launch_bounds__(kResThreads)
+void gl_tap_rot_q8_kernel(
+    const float* __restrict__ h, const half* __restrict__ suh, int8_t* __restrict__ xq, float* __restrict__ xs,
+    const int* __restrict__ valid_rows) {
+    const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (m >= *valid_rows) return;
+    __shared__ float sm[13];
+    float v[4][4], mx = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int col = (warp * 4 + g) * 128 + lane * 4;
+        const float4 x = *reinterpret_cast<const float4*>(h + (size_t)m * kH + col), su = gl_load_h4(suh + col);
+        v[g][0] = x.x * su.x; v[g][1] = x.y * su.y; v[g][2] = x.z * su.z; v[g][3] = x.w * su.w;
+        ember::exl3::warp_hadamard_128(v[g]);
+        mx = fmaxf(mx, gl_amax4(v[g]));
     }
-    #undef GL_WIDE_CASE
+    mx = gl_wmax(mx);
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    float rm = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 13; ++w) rm = fmaxf(rm, sm[w]);
+    const float iq = 1.0f / gl_q8_scale(mx, rm);
+    if (lane == 0) gl_put_q8_scales(xs, 13, m, warp, sm, rm);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) gl_put_q8(xq + (size_t)m * kH, (warp * 4 + g) * 128 + lane * 4, v[g], iq);
+}
+
+// Up to NJ INT8 GEMMs in one launch. One CTA: 128 columns x kWideTok rows over 1 / split of K; one warp owns 16 columns.
+// Raw partials part[split, kWideM, N]. The kWideM / kWideTok row tiles of one weight block are neighbours in the grid, so
+// they run side by side and the second weight read hits L2. A row's result does not depend on its position in the chunk.
+struct GlWideJob {
+    const uint32_t* trellis;
+    const int8_t*   xq;      // [kWideM, K]
+    const float*    xs;      // scale table, see gl_put_q8_scales
+    void*           part;
+    int             K, N, w16, split;
+    bool            half_out; // half partials in units of the row scale
+    bool            add;      // part += (split must be 1)
+};
+template <int NJ = 4>
+struct GlWideBatch {
+    GlWideJob  job[NJ] = {};
+    int        n = 0;
+    const int* valid_rows = nullptr;
+    void add(const Exl3Linear& W, const int8_t* xq, const float* xs, void* part, int K, int N, int split, bool half_out = false) {
+        job[n++] = {W.trellis, xq, xs, part, K, N, W.w16, split, half_out, false};
+    }
+    int blocks() const {
+        int b = 0;
+        for (int i = 0; i < n; ++i) b += job[i].N / 128 * job[i].split;
+        return b * (kWideM / kWideTok);
+    }
+};
+
+// Two CTAs of 128 registers per SM, 128 rows each: one block of 256 rows leaves the Tensor Cores idle at every sync.
+constexpr int kWideOcc = 2;
+constexpr int kWideNT  = kWideTok / 8;
+constexpr int kWidePP  = 2; // tile pairs (32 inputs each) per block sync
+
+template <int K_BITS, bool HALF>
+__device__ __forceinline__ void gl_wide_tiles(
+    const GlWideJob& j, int tok0, int tn, int s0, int s1, // K segments [s0, s1)
+    uint4* sx,       // [2][kWidePP][kWideTok * 2]
+    uint32_t* ws,    // [2][8 warps][kWidePP * 2 tiles][64]
+    int (&c)[kWideNT][4]) {
+    using Win = ember::exl3::Q4wWindow<K_BITS, HALF>;
+    constexpr int T = Win::tile_u32, NW = Win::NW, NTile = 2 * kWidePP;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tid4 = lane & 3;
+    const Win win(lane);
+    const int tiles_n = j.N >> 4, steps = (s1 - s0) * (kQSeg / 32 / kWidePP);
+    const uint32_t stride = (uint32_t)tiles_n * T;
+    const uint32_t* g = j.trellis + ((size_t)s0 * (kQSeg / 16) * tiles_n + tn) * T;
+    const uint4* x = reinterpret_cast<const uint4*>(j.xq + (size_t)(tok0 + (tid >> 1)) * j.K + s0 * kQSeg) + (tid & 1);
+    // Needed once per segment: parked in SMEM, because registers decide the speed of the loop.
+    __shared__ const float2* s_ratio[4];
+    if (tid < 4) s_ratio[tid] = reinterpret_cast<const float2*>(j.xs + (size_t)(j.K / kQSeg + s0) * kWideM + tok0) + tid;
+    ws += warp * NTile * 64;
+
+    uint2 w[NTile];
+    uint4 xn[kWidePP];
+    auto load = [&]() {
+        #pragma unroll
+        for (int t = 0; t < NTile; ++t) {
+            w[t] = make_uint2(0u, 0u);
+            if constexpr (T <= 32) { if (lane < T)     w[t].x = __ldg(g + lane); }
+            else                   { if (lane < T / 2) w[t]   = __ldg(reinterpret_cast<const uint2*>(g) + lane); }
+            g += stride;
+        }
+        #pragma unroll
+        for (int i = 0; i < kWidePP; ++i) xn[i] = __ldg(x + i * 2);
+        x += 2 * kWidePP;
+    };
+    auto park = [&](int buf) {
+        #pragma unroll
+        for (int t = 0; t < NTile; ++t) {
+            uint32_t* p = ws + buf * (8 * NTile * 64) + t * 64;
+            if constexpr (T <= 32) { if (lane < T)     p[lane] = w[t].x; }
+            else                   { if (lane < T / 2) reinterpret_cast<uint2*>(p)[lane] = w[t]; }
+        }
+        #pragma unroll
+        for (int i = 0; i < kWidePP; ++i) sx[(buf * kWidePP + i) * (kWideTok * 2) + tid] = xn[i];
+    };
+    load();
+    park(0);
+    #pragma unroll 1
+    for (int k = 0; k < steps; ++k) {
+        if (k + 1 < steps) load();
+        __syncthreads();
+        if (k > 0 && (k & (kQSeg / 32 / kWidePP - 1)) == 0) {
+            const float2* ratio = s_ratio[tid4] + (size_t)(k / (kQSeg / 32 / kWidePP)) * (kWideM / 2);
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const float2 r = __ldg(ratio + t * 4);
+                c[t][0] = __float2int_rn((float)c[t][0] * r.x); c[t][1] = __float2int_rn((float)c[t][1] * r.y);
+                c[t][2] = __float2int_rn((float)c[t][2] * r.x); c[t][3] = __float2int_rn((float)c[t][3] * r.y);
+            }
+        }
+        const int buf = k & 1;
+        const uint2* sb = reinterpret_cast<const uint2*>(sx + buf * kWidePP * (kWideTok * 2)) + group * 4 + tid4;
+        #pragma unroll
+        for (int i = 0; i < kWidePP; ++i) {
+            uint32_t a[4];
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                uint32_t q[NW];
+                #pragma unroll
+                for (int n = 0; n < NW; ++n) q[n] = ws[buf * (8 * NTile * 64) + (i * 2 + t) * 64 + win.at[n]];
+                win.decode_s8(q, a[2 * t], a[2 * t + 1]);
+            }
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const uint2 b = sb[i * (kWideTok * 4) + t * 32];
+                gl_mma_m16n8k32_s8(c[t], a[0], a[1], a[2], a[3], b.x, b.y);
+            }
+        }
+        if (k + 1 < steps) park(buf ^ 1);
+    }
+}
+
+template <int NJ>
+__global__ __launch_bounds__(256, kWideOcc)
+void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
+    constexpr int TT = kWideM / kWideTok;
+    const int tok0 = (blockIdx.x % TT) * kWideTok, rows = *b.valid_rows;
+    if (tok0 >= rows) return;
+    __shared__ uint4 sx[2 * kWidePP * kWideTok * 2];
+    __shared__ __align__(8) uint32_t ws[2 * 8 * kWidePP * 2 * 64];
+    auto locate = [&](int& split, int& tn) {
+        int i = 0, blk;
+        asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(blk)); // keep output pointers out of the tile loop's registers
+        blk /= TT;
+        for (int n; i < b.n - 1 && blk >= (n = (b.job[i].N >> 7) * b.job[i].split); ++i) blk -= n;
+        const int nblk = b.job[i].N >> 7;
+        split = blk / nblk;
+        tn    = (blk - split * nblk) * 8 + (threadIdx.x >> 5);
+        return i;
+    };
+    auto seg_range = [](const GlWideJob& j, int split, int& s0, int& s1) {
+        const int segs = j.K / kQSeg, per = (segs + j.split - 1) / j.split;
+        s0 = min(split * per, segs); s1 = min(s0 + per, segs);
+    };
+    int c[kWideNT][4] = {};
+    {
+        int split, tn, s0, s1;
+        const GlWideJob j = b.job[locate(split, tn)];
+        seg_range(j, split, s0, s1);
+        #define GL_WIDE_CASE(W16, KB, HLF) case W16: gl_wide_tiles<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, c); break;
+        switch (j.w16) {
+            GL_WIDE_CASE(40,  2, true)
+            GL_WIDE_CASE(48,  3, false)
+            GL_WIDE_CASE(56,  3, true)
+            GL_WIDE_CASE(64,  4, false)
+            GL_WIDE_CASE(72,  4, true)
+            GL_WIDE_CASE(80,  5, false)
+            GL_WIDE_CASE(96,  6, false)
+            GL_WIDE_CASE(112, 7, false)
+            GL_WIDE_CASE(128, 8, false)
+            default: break;
+        }
+        #undef GL_WIDE_CASE
+    }
+    int split, tn, s0, s1;
+    const GlWideJob j = b.job[locate(split, tn)];
+    seg_range(j, split, s0, s1);
+    const int lane = threadIdx.x & 31, col = tn * 16 + (lane >> 2), segs = j.K / kQSeg;
+    #pragma unroll
+    for (int t = 0; t < kWideNT; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int m = tok0 + t * 8 + (lane & 3) * 2 + r;
+            if (m >= rows) continue;
+            const float u = j.xs[(size_t)(s1 - 1) * kWideM + m] * ember::exl3::kCb8Scale;
+            const float d0 = (float)c[t][r] * u, d1 = (float)c[t][r + 2] * u;
+            if (j.half_out) {
+                const float iu = 1.0f / j.xs[(size_t)2 * segs * kWideM + m];
+                half* o = static_cast<half*>(j.part) + (size_t)m * j.N + col;
+                o[0] = __float2half_rn(d0 * iu); o[8] = __float2half_rn(d1 * iu);
+            } else {
+                float* o = static_cast<float*>(j.part) + ((size_t)split * kWideM + m) * j.N + col;
+                if (j.add) { o[0] += d0; o[8] += d1; }
+                else       { o[0]  = d0; o[8]  = d1; }
+            }
+        }
+    }
+}
+
+template <int NJ>
+inline void launch_gl_wide_batch(cudaStream_t st, const GlWideBatch<NJ>& b) {
+    gl_exl3_wide_batch_kernel<NJ><<<b.blocks(), 256, 0, st>>>(b);
 }
 
 // =============================================================================

@@ -309,6 +309,57 @@ void gl_df_ctx_rot_kernel(GlDfCtxRot a) {
     }
 }
 
+// Wide-prefill version of gl_df_ctx_rot_kernel: the K or the V inputs of all 5 layers as INT8. Grid: kWideM, 416 threads.
+struct GlDfCtxRotQ8 {
+    const float *part;            // [kWideM, kDfH]
+    const half  *svh;
+    const float *w;
+    const half  *suh[kDfLayers];
+    int8_t      *xq[kDfLayers];
+    float       *xs[kDfLayers];
+    const int   *valid_rows;
+};
+__global__ __launch_bounds__(kResThreads)
+void gl_df_ctx_rot_q8_kernel(GlDfCtxRotQ8 a) {
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (r >= *a.valid_rows) return;
+    auto col = [&](int g) { return (warp * 4 + g) * 128 + lane * 4; };
+    float y[4][4], ss = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        gl_reduce_rot_out(a.part, a.svh, 1, kWideM, kDfH, r, col(g), y[g]);
+        ss += y[g][0] * y[g][0] + y[g][1] * y[g][1] + y[g][2] * y[g][2] + y[g][3] * y[g][3];
+    }
+    const float s = gl_df_inv_rms(ss);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float4 w = *reinterpret_cast<const float4*>(a.w + col(g));
+        y[g][0] *= s * w.x; y[g][1] *= s * w.y; y[g][2] *= s * w.z; y[g][3] *= s * w.w;
+    }
+    __shared__ float sm[kDfLayers][13];
+    #pragma unroll 1
+    for (int i = 0; i < kDfLayers; ++i) {
+        float v[4][4], mx = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 su = gl_load_h4(a.suh[i] + col(g));
+            v[g][0] = y[g][0] * su.x; v[g][1] = y[g][1] * su.y; v[g][2] = y[g][2] * su.z; v[g][3] = y[g][3] * su.w;
+            ember::exl3::warp_hadamard_128(v[g]);
+            mx = fmaxf(mx, gl_amax4(v[g]));
+        }
+        mx = gl_wmax(mx);
+        if (lane == 0) sm[i][warp] = mx;
+        __syncthreads();
+        float rm = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 13; ++k) rm = fmaxf(rm, sm[i][k]);
+        const float iq = 1.0f / gl_q8_scale(mx, rm);
+        if (lane == 0) gl_put_q8_scales(a.xs[i], 13, r, warp, sm[i], rm);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) gl_put_q8(a.xq[i] + (size_t)r * kDfH, col(g), v[g], iq);
+    }
+}
+
 // Context K/V of all 5 layers -> KV rings. Grid: dim3(kDfKv, M, kDfLayers), 32 threads.
 struct GlDfCtxKv { GlDfKv l[kDfLayers]; };
 __global__ __launch_bounds__(32)
@@ -750,6 +801,11 @@ struct GlimmerDFlash2 {
     static constexpr size_t kDfPart = (size_t)kDfB * std::max({kMaxSplit * (kDfQDim + 2 * kDfKvDim), kMaxSplit * kDfH, 2 * 2 * kDfI,
                                                                kMaxSplit * 2 * kDfLayers * kDfKvDim});
 
+    static constexpr size_t scratch_floats() { // upper bound of what bind_scratch() takes, including alignment
+        constexpr size_t B = kDfB;
+        return B * (3 * kDfH + kDfCoef + kDfQDim + kDfHeads * kDfAttnSplit * (kDfD + 2) + kDfRank) + kDfLayers * B * kDfH + kDfPart + 10 * 64;
+    }
+
     // Carve scratch out of `base` (must stay valid and unused by others while a DFlash2 graph runs).
     bool bind_scratch(float* base, size_t floats, const uint16_t* embd_host, int sms) {
         sm_count = sms;
@@ -805,6 +861,46 @@ struct GlimmerDFlash2 {
         gl_df_ctx_rot_kernel<<<M, kResThreads, 0, st>>>(c);
         launch_gl_exl3_batch<M>(st, b, sm_count);
         gl_df_ctx_store_kernel<<<dim3(kDfKv, M, kDfLayers), 32, 0, st>>>(kv, sp, M, d_pos, valid_rows);
+    }
+
+    // Wide prefill: fc reads the five taps one after another, so its output accumulates in fc_acc [kWideM, kDfH] while the
+    // target runs and no [rows, 5 * kDfH] tap buffer is needed. xq: [kWideM, kDfH].
+    void record_tap_wide(cudaStream_t st, const float* target_h, int slot, int8_t* xq, float* xs, float* fc_acc, const int* valid_rows) {
+        gl_tap_rot_q8_kernel<<<kWideM, kResThreads, 0, st>>>(target_h, fc.suh + (size_t)slot * kDfH, xq, xs, valid_rows);
+        Exl3Linear w = fc;
+        w.trellis += (size_t)slot * (kDfH / 16) * (kDfH / 16) * (fc.w16 / 2);
+        GlWideBatch<1> b;
+        b.valid_rows = valid_rows;
+        b.add(w, xq, xs, fc_acc, kDfH, kDfH, 1);
+        b.job[0].add = slot > 0;
+        launch_gl_wide_batch(st, b);
+    }
+    // fc_acc -> K/V of all layers -> rings at *d_pos. `scratch` holds kWideCtxFloats, `xs` 5 scale tables.
+    static constexpr size_t kWideCtxFloats = (size_t)kWideM * (kDfLayers * kDfH / 4 + 2 * kDfLayers * kDfKvDim);
+    void record_context_wide(cudaStream_t st, const float* fc_acc, float* scratch, float* xs, const int32_t* d_pos, const int* valid_rows) {
+        float* pkv = scratch + (size_t)kWideM * kDfLayers * kDfH / 4;
+        constexpr size_t n = (size_t)kWideM * kDfKvDim;
+        GlDfCtxKv kv;
+        for (int side = 0; side < 2; ++side) { // K, then V
+            GlDfCtxRotQ8 c;
+            c.part = fc_acc; c.svh = fc.svh; c.w = hidden_norm; c.valid_rows = valid_rows;
+            GlWideBatch<kDfLayers> b;
+            b.valid_rows = valid_rows;
+            for (int i = 0; i < kDfLayers; ++i) {
+                const Exl3Linear& W = side ? L[i].v : L[i].k;
+                float* part = pkv + (size_t)(2 * i + side) * n;
+                c.suh[i] = W.suh;
+                c.xq[i]  = reinterpret_cast<int8_t*>(scratch) + (size_t)i * kWideM * kDfH;
+                c.xs[i]  = xs + (size_t)i * kWideM * (2 * kDfH / kQSeg + 1);
+                b.add(W, c.xq[i], c.xs[i], part, kDfH, kDfKvDim, 1);
+                GlDfKv& o = kv.l[i];
+                if (side) { o.pv = part; o.svv = W.svh; o.vc = L[i].vc; }
+                else      { o.pk = part; o.svk = W.svh; o.kc = L[i].kc; o.kn = L[i].kn; }
+            }
+            gl_df_ctx_rot_q8_kernel<<<kWideM, kResThreads, 0, st>>>(c);
+            launch_gl_wide_batch(st, b);
+        }
+        gl_df_ctx_store_kernel<<<dim3(kDfKv, kWideM, kDfLayers), 32, 0, st>>>(kv, 1, kWideM, d_pos, valid_rows);
     }
 
     // Residual update from `sub`'s partials through conv side 1 (nullptr right after embedding), then norm into x / xh.

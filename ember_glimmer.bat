@@ -2,17 +2,19 @@
 setlocal
 set "HERE=%~dp0"
 if not defined EMBER_GLIMMER_MODEL (
-    if exist "E:\ember-models\Ember-Glimmer-1.5-30B-KFC-16G\config.json" (
-        set "EMBER_GLIMMER_MODEL=E:\ember-models\Ember-Glimmer-1.5-30B-KFC-16G"
-    ) else (
+    if exist "F:\ember\models\Ember-Glimmer-1.5-30B-King\config.json" (
+        set "EMBER_GLIMMER_MODEL=F:\ember\models\Ember-Glimmer-1.5-30B-King"
+    ) else if exist "E:\ember-models\glimmer_rungs\honk-hq-4.0\config.json" (
         set "EMBER_GLIMMER_MODEL=E:\ember-models\glimmer_rungs\honk-hq-4.0"
     )
 )
 if not defined EMBER_DFLASH2 (
-    if exist "E:\ember-models\glimmer_rungs\asst-honk-3.0\model.safetensors" (
+    if exist "F:\ember\models\asst-honk-3.0\model.safetensors" (
+        set "EMBER_DFLASH2=F:\ember\models\asst-honk-3.0\model.safetensors"
+    ) else if exist "E:\ember-models\glimmer_rungs\asst-honk-3.0\model.safetensors" (
         set "EMBER_DFLASH2=E:\ember-models\glimmer_rungs\asst-honk-3.0\model.safetensors"
-    ) else if exist "E:\ember-models\glimmer_rungs\asst-aktor-4.0\model.safetensors" (
-        set "EMBER_DFLASH2=E:\ember-models\glimmer_rungs\asst-aktor-4.0\model.safetensors"
+    ) else if exist "F:\ember\models\asst-aktor-4.0\model.safetensors" (
+        set "EMBER_DFLASH2=F:\ember\models\asst-aktor-4.0\model.safetensors"
     )
 )
 if not defined EMBER_GLIMMER_PORT set "EMBER_GLIMMER_PORT=19125"

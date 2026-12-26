@@ -3,24 +3,28 @@
 //
 // Hybrid 3:1 layout (52 layers):
 //   - 39 Sliding-Window layers (layer % 4 != 3):
-//       * Lossless FP16 ring buffer of length 2048 -> [39, 2048, 2, 128] K + V = 78.0 MiB fixed VRAM!
+//       * Lossless FP16 ring of 2304 slots (2048 window + one 256-row prefill chunk) -> [39, 2304, 2, 128] K + V = 87.8 MiB.
+//         A whole chunk is stored before attention reads it, so the ring must hold the window of its first row too.
 //       * Half-split RoPE (theta = 500000.0) after weightless QK-norm (Q scaled by 3.87).
 //   - 13 Global Full-Attention layers (layer % 4 == 3):
 //       * Per-32-dim Q4_0 linear VRAM cache -> [13, max_seq, 2, 16] uint32 + [13, max_seq, 2, 4] half
 //         = 3.60 MiB per 1K tokens (468 MiB at 128K, 936 MiB at 256K — 100% pure VRAM, zero PCIe!).
 //       * NoPE (zero rotary embedding!) after weightless QK-norm (Q scaled by 3.87).
 //
-// Both verify/decode (M = 1..16) and wide prefill (up to kWideM = 512) run through Split-K FlashDecoding.
+// Every path is Split-K FlashDecoding over ABSOLUTE positions: which split a key belongs to, and the order in which it is
+// summed, depends only on its position. A row's result is therefore bit-identical for every verify width / prefill chunking.
 
 #include "glimmer_kernels.cuh"
 #include <cstdio>
 
 namespace ember::glimmer {
 
-constexpr int kSwaRing      = 2048;
-constexpr int kSwaRingMask  = kSwaRing - 1;
-constexpr int kAttnSplits   = 8;     // 32 heads * 8 splits = 256 CTAs (saturates 70-128 SMs cleanly!)
-constexpr int kPrefillRows  = 16;    // Attention query tile during wide prefill
+constexpr int kSwaRing      = kWindow + kWideM; // slot = pos % kSwaRing; multiple of 16 (Tensor Core key tile)
+constexpr int kAttnSplits   = 8;     // decode, sliding layers: 32 heads * 8 splits = 256 CTAs
+constexpr int kTcSplits     = 32;    // decode, Tensor Core kernel; also the stride of all decode partials
+constexpr int kTcMinPos     = 4096;  // decode: rows from this position on use the Tensor Core kernel
+constexpr int kWideSplits   = 2;     // wide prefill (Tensor Core kernel): 32 row groups * 2 KV heads * 2 = 128 CTAs
+static_assert(kSwaRing % 16 == 0 && kSwaRing >= kWindow + kWideM);
 
 // Maps layer index 0..51 -> sliding index 0..38 (or -1 if global) and global index 0..12 (or -1 if sliding)
 inline constexpr bool is_full_layer(int l)  { return (l & 3) == 3; }
@@ -30,9 +34,9 @@ inline constexpr int  full_layer_idx(int l) { return is_full_layer(l) ? (l >> 2)
 struct GlimmerHybridKv {
     int max_seq = 131072;
 
-    // 39 Sliding-Window layers (FP16 ring, 2048 slots)
-    half* d_swa_k = nullptr; // [39, 2048, 2, 128]
-    half* d_swa_v = nullptr; // [39, 2048, 2, 128]
+    // 39 Sliding-Window layers (FP16 ring)
+    half* d_swa_k = nullptr; // [39, kSwaRing, 2, 128]
+    half* d_swa_v = nullptr; // [39, kSwaRing, 2, 128]
 
     // 13 Global NoPE layers (Q4_0 linear VRAM, max_seq slots)
     // Per head (128 dims): 4 groups of 32 dims -> 16 uint32 (8 nibbles/u32 = 128 nibbles = 64B) + 4 half scales (8B)
@@ -40,10 +44,6 @@ struct GlimmerHybridKv {
     uint32_t* d_full_vq = nullptr; // [13, max_seq, 2, 16]
     half*     d_full_ks = nullptr; // [13, max_seq, 2, 4]
     half*     d_full_vs = nullptr; // [13, max_seq, 2, 4]
-
-    // FlashDecoding partial reduction buffers: [kPrefillRows, kHeads, kAttnSplits, kHeadDim] & [..., 2]
-    float* d_part_o  = nullptr;
-    float* d_part_ml = nullptr;
 
     size_t vram_bytes = 0;
 
@@ -60,12 +60,10 @@ struct GlimmerHybridKv {
         const size_t swa_elems  = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
         const size_t full_q_el  = (size_t)kFullLayers * max_seq * kKvHeads * 16;
         const size_t full_s_el  = (size_t)kFullLayers * max_seq * kKvHeads * 4;
-        const size_t part_slots = (size_t)kPrefillRows * kHeads * kAttnSplits;
 
         if (!av(&d_swa_k, swa_elems) || !av(&d_swa_v, swa_elems) ||
             !av(&d_full_kq, full_q_el) || !av(&d_full_vq, full_q_el) ||
-            !av(&d_full_ks, full_s_el) || !av(&d_full_vs, full_s_el) ||
-            !av(&d_part_o, part_slots * kHeadDim) || !av(&d_part_ml, part_slots * 2)) {
+            !av(&d_full_ks, full_s_el) || !av(&d_full_vs, full_s_el)) {
             free_all();
             return false;
         }
@@ -82,7 +80,6 @@ struct GlimmerHybridKv {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_swa_k); cf(d_swa_v);
         cf(d_full_kq); cf(d_full_vq); cf(d_full_ks); cf(d_full_vs);
-        cf(d_part_o); cf(d_part_ml);
         vram_bytes = 0;
     }
 
@@ -93,164 +90,37 @@ struct GlimmerHybridKv {
 };
 
 // =============================================================================
-// 1. QK Weightless RMSNorm (eps=1e-5, Q *= 3.87) + Conditional RoPE + KV Store
-//    Grid: dim3(kHeads + kKvHeads = 34, M), 64 threads (2 warps = 128 dims = 64 RoPE pairs!).
+// 1. Decode / verify on sliding layers: one block serves 1 query head, 1 split and up to M_TILE rows, so every K/V vector
+//    is loaded once for all rows. Grid: kHeads * kAttnSplits = 256 blocks, 256 threads (8 warps).
+//    Both FP32 kernels here serve rows in front of kTcMinPos and fill the first kAttnSplits of kTcSplits partials.
 // =============================================================================
-template <bool DO_ROPE>
-__device__ __forceinline__ void gl_qk_norm_rope_pair(
-    const float* __restrict__ src, int pos, int i, float scale_mul, float& a, float& b) {
-    a = src[i];
-    b = src[i + 64];
-    float ss = a * a + b * b;
-    __shared__ float part[2];
-    ss = gl_wsum(ss);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    const float inv = rsqrtf((part[0] + part[1]) * (1.0f / 128.0f) + kRmsEps) * scale_mul;
-    const float u = a * inv, v = b * inv;
-    if constexpr (DO_ROPE) {
-        float sn, cs;
-        sincosf((float)pos * powf(kRopeTheta, -(float)i / 64.0f), &sn, &cs);
-        a = u * cs - v * sn;
-        b = v * cs + u * sn;
-    } else {
-        a = u;
-        b = v;
-    }
+// One lane's 4 dims of a split's sum; the splits these kernels do not have get weight 0.
+__device__ __forceinline__ void gl_put_attn_partial(float* part_o, float* part_ml, int r, int h, int split, const float4& a, float m, float l) {
+    const int lane = threadIdx.x & 31;
+    const size_t at = ((size_t)r * kHeads + h) * kTcSplits + split;
+    reinterpret_cast<float4*>(part_o + at * kHeadDim)[lane] = a;
+    if (lane == 0) { part_ml[at * 2] = m; part_ml[at * 2 + 1] = l; }
+    else if (lane * kAttnSplits + split < kTcSplits) part_ml[(at + lane * kAttnSplits) * 2 + 1] = 0.0f;
 }
 
-// Sliding layer (RoPE + FP16 ring store). Grid: dim3(34, M), 64 threads.
-__global__ void gl_prep_qkv_swa_kernel(
-    float* __restrict__          q_m,      // [M, 4096] in-place
-    const float* __restrict__    k_m,      // [M, 256]
-    const float* __restrict__    v_m,      // [M, 256]
-    half* __restrict__           swa_k,    // [2048, 2, 128]
-    half* __restrict__           swa_v,    // [2048, 2, 128]
-    const int32_t* __restrict__  d_pos,
-    const int* __restrict__      valid_rows) {
-    const int m = blockIdx.y;
-    if (valid_rows && m >= *valid_rows) return;
-    const int blk = blockIdx.x;
-    const int i   = threadIdx.x; // 0..63
-    const int pos = (*d_pos) + m;
-
-    if (blk < kHeads) {
-        float* q = q_m + (size_t)m * kQDim + blk * kHeadDim;
-        float a, b;
-        gl_qk_norm_rope_pair<true>(q, pos, i, kQkScale, a, b);
-        q[i] = a; q[i + 64] = b;
-    } else {
-        const int hkv = blk - kHeads;
-        const float* k = k_m + (size_t)m * kKvDim + hkv * kHeadDim;
-        const float* v = v_m + (size_t)m * kKvDim + hkv * kHeadDim;
-        float a, b;
-        gl_qk_norm_rope_pair<true>(k, pos, i, 1.0f, a, b);
-        const size_t at = ((size_t)(pos & kSwaRingMask) * kKvHeads + hkv) * kHeadDim;
-        swa_k[at + i]      = __float2half_rn(a);
-        swa_k[at + i + 64] = __float2half_rn(b);
-        swa_v[at + i]      = __float2half_rn(v[i]);
-        swa_v[at + i + 64] = __float2half_rn(v[i + 64]);
-    }
-}
-
-// Helper: quantize 128 floats in smem[128] -> 16 uint32 (4 groups of 32 dims, 8 nibbles/u32) + 4 half scales.
-// Called by 64 threads (thread 0..31 packs group 0/1, etc. -> simpler: first 16 threads pack 16 uint32s!).
-__device__ __forceinline__ void gl_pack_q4_128(
-    const float (&smem)[128], int tid, uint32_t* __restrict__ q_dst, half* __restrict__ s_dst) {
-    // 4 groups of 32 elements: g = 0..3
-    // Each of the 4 groups is handled by 16 threads (tid / 16 = g, local = tid & 15 -> 2 elems each)
-    const int g = tid >> 4;     // 0..3
-    const int l = tid & 15;     // 0..15
-    const float v0 = smem[g * 32 + l * 2];
-    const float v1 = smem[g * 32 + l * 2 + 1];
-    float amax = fmaxf(fabsf(v0), fabsf(v1));
-    #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float sc = (amax > 1e-8f) ? (amax / 7.0f) : 0.0f;
-    const float isc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (l == 0) s_dst[g] = __float2half_rn(sc);
-
-    // Pack 8 consecutive elements into one uint32 (4 uint32s per group -> 16 uint32s per 128-dim head)
-    // Threads l in {0, 4, 8, 12} pack 8 elements (g*32 + (l/4)*8 .. +7)
-    if ((l & 3) == 0) {
-        const int u_idx = g * 4 + (l >> 2);
-        const int base  = g * 32 + (l >> 2) * 8;
-        uint32_t packed = 0u;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int q = __float2int_rn(smem[base + j] * isc);
-            q = max(-7, min(7, q)) + 8; // unsigned nibble 1..15, center 8
-            packed |= (static_cast<uint32_t>(q) << (j * 4));
-        }
-        q_dst[u_idx] = packed;
-    }
-}
-
-// Global NoPE layer (No RoPE + Q4_0 linear VRAM store). Grid: dim3(34, M), 64 threads.
-__global__ void gl_prep_qkv_full_q4_kernel(
-    float* __restrict__          q_m,       // [M, 4096] in-place
-    const float* __restrict__    k_m,       // [M, 256]
-    const float* __restrict__    v_m,       // [M, 256]
-    uint32_t* __restrict__       full_kq,   // [max_seq, 2, 16]
-    half* __restrict__           full_ks,   // [max_seq, 2, 4]
-    uint32_t* __restrict__       full_vq,   // [max_seq, 2, 16]
-    half* __restrict__           full_vs,   // [max_seq, 2, 4]
-    const int32_t* __restrict__  d_pos,
-    const int* __restrict__      valid_rows) {
-    const int m = blockIdx.y;
-    if (valid_rows && m >= *valid_rows) return;
-    const int blk = blockIdx.x;
-    const int i   = threadIdx.x; // 0..63
-    const int pos = (*d_pos) + m;
-
-    if (blk < kHeads) {
-        float* q = q_m + (size_t)m * kQDim + blk * kHeadDim;
-        float a, b;
-        gl_qk_norm_rope_pair<false>(q, pos, i, kQkScale, a, b);
-        q[i] = a; q[i + 64] = b;
-    } else {
-        const int hkv = blk - kHeads;
-        const float* k = k_m + (size_t)m * kKvDim + hkv * kHeadDim;
-        const float* v = v_m + (size_t)m * kKvDim + hkv * kHeadDim;
-        float ka, kb;
-        gl_qk_norm_rope_pair<false>(k, pos, i, 1.0f, ka, kb);
-        __shared__ float sk[128], sv[128];
-        sk[i] = ka; sk[i + 64] = kb;
-        sv[i] = v[i]; sv[i + 64] = v[i + 64];
-        __syncthreads();
-        const size_t q_off = ((size_t)pos * kKvHeads + hkv) * 16;
-        const size_t s_off = ((size_t)pos * kKvHeads + hkv) * 4;
-        gl_pack_q4_128(sk, i, full_kq + q_off, full_ks + s_off);
-        gl_pack_q4_128(sv, i, full_vq + q_off, full_vs + s_off);
-    }
-}
-
-// =============================================================================
-// 2. Split-K FlashDecoding Attention (Sliding FP16 Ring & Global Q4_0 Linear)
-//    One block serves 1 query head, 1 split, and up to M_TILE rows simultaneously,
-//    so every K/V vector is loaded ONCE and reused across all M_TILE query rows!
-//    Grid: kHeads * kAttnSplits = 256 blocks, 256 threads (8 warps).
-// =============================================================================
 template <int M_TILE>
 __global__ void gl_attn_swa_fp16_kernel(
     const float* __restrict__   q_m,       // [total_rows, 4096]
-    const half* __restrict__    swa_k,     // [2048, 2, 128]
-    const half* __restrict__    swa_v,     // [2048, 2, 128]
-    float* __restrict__         part_o,    // [M_TILE, 32, kAttnSplits, 128]
-    float* __restrict__         part_ml,   // [M_TILE, 32, kAttnSplits, 2]
+    const half* __restrict__    swa_k,     // [kSwaRing, 2, 128]
+    const half* __restrict__    swa_v,     // [kSwaRing, 2, 128]
+    float* __restrict__         part_o,    // [M_TILE, 32, kTcSplits, 128]
+    float* __restrict__         part_ml,   // [M_TILE, 32, kTcSplits, 2]
     const int32_t* __restrict__ d_pos,
-    int                         row_off,
-    const int* __restrict__     valid_rows) {
+    int                         row_off) {
     const int split = blockIdx.x % kAttnSplits;
     const int h     = blockIdx.x / kAttnSplits;
     const int kh    = h / (kHeads / kKvHeads); // 16 Q heads per KV head!
     const int warp  = threadIdx.x >> 5;
     const int lane  = threadIdx.x & 31;
 
-    const int n_valid = valid_rows ? min(M_TILE, max(0, *valid_rows - row_off)) : M_TILE;
-    if (n_valid <= 0) return;
-
     const int pos0 = (*d_pos) + row_off;
+    const int n_valid = min(M_TILE, kTcMinPos - pos0);
+    if (n_valid <= 0) return;
     const int last = pos0 + n_valid - 1;
     const int lo   = max(0, pos0 - (kWindow - 1));
     constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128) (qk_scale 3.87 already folded into Q!)
@@ -259,15 +129,15 @@ __global__ void gl_attn_swa_fp16_kernel(
     float  mx[M_TILE], ls[M_TILE];
     #pragma unroll
     for (int r = 0; r < M_TILE; ++r) {
-        q[r]   = (r < n_valid) ? reinterpret_cast<const float4*>(q_m + (size_t)(row_off + r) * kQDim + h * kHeadDim)[lane]
-                               : make_float4(0, 0, 0, 0);
+        q[r]   = reinterpret_cast<const float4*>(q_m + (size_t)(row_off + r) * kQDim + h * kHeadDim)[lane];
         acc[r] = make_float4(0, 0, 0, 0);
         mx[r]  = -1e30f;
         ls[r]  = 0.0f;
     }
 
-    for (int p = lo + split * 8 + warp; p <= last; p += 8 * kAttnSplits) {
-        const size_t at = ((size_t)(p & kSwaRingMask) * kKvHeads + kh) * kHeadDim;
+    // Start on a multiple of 64 so that a key's split and warp do not depend on row_off / M_TILE (rows mask p < lo).
+    for (int p = (lo & ~(8 * kAttnSplits - 1)) + split * 8 + warp; p <= last; p += 8 * kAttnSplits) {
+        const size_t at = ((size_t)(p % kSwaRing) * kKvHeads + kh) * kHeadDim;
         const uint2 kw = reinterpret_cast<const uint2*>(swa_k + at)[lane];
         const uint2 vw = reinterpret_cast<const uint2*>(swa_v + at)[lane];
         const float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&kw.x));
@@ -276,9 +146,8 @@ __global__ void gl_attn_swa_fp16_kernel(
         const float2 v1 = __half22float2(*reinterpret_cast<const half2*>(&vw.y));
         #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
-            if (r >= n_valid) continue;
             const int qp = pos0 + r;
-            if (p > qp || p <= qp - kWindow) continue;
+            if (r >= n_valid || p > qp || p <= qp - kWindow) continue;
             const float s = gl_wsum(q[r].x * k0.x + q[r].y * k0.y + q[r].z * k1.x + q[r].w * k1.y) * kScale;
             float w = 1.0f;
             if (s > mx[r]) {
@@ -315,15 +184,13 @@ __global__ void gl_attn_swa_fp16_kernel(
                 l += f * sl[w][r];
                 a.x += f * sv.x; a.y += f * sv.y; a.z += f * sv.z; a.w += f * sv.w;
             }
-            const size_t out_at = ((size_t)r * kHeads + h) * kAttnSplits + split;
-            reinterpret_cast<float4*>(part_o + out_at * kHeadDim)[lane] = a;
-            if (lane == 0) { part_ml[out_at * 2] = m; part_ml[out_at * 2 + 1] = l; }
+            gl_put_attn_partial(part_o, part_ml, r, h, split, a, m, l);
         }
         __syncthreads();
     }
 }
 
-// Global NoPE layer Split-K FlashDecoding over Q4_0 linear VRAM cache.
+// Decode / verify on global layers.
 // Lane 0..31 reads 4 consecutive dims = 1 half-word (4 nibbles) of uint32[16] + group scale half[4]!
 template <int M_TILE>
 __global__ void gl_attn_full_q4_kernel(
@@ -335,8 +202,7 @@ __global__ void gl_attn_full_q4_kernel(
     float* __restrict__         part_o,
     float* __restrict__         part_ml,
     const int32_t* __restrict__ d_pos,
-    int                         row_off,
-    const int* __restrict__     valid_rows) {
+    int                         row_off) {
     const int split = blockIdx.x % kAttnSplits;
     const int h     = blockIdx.x / kAttnSplits;
     const int kh    = h / (kHeads / kKvHeads);
@@ -346,10 +212,9 @@ __global__ void gl_attn_full_q4_kernel(
     const int hi4   = (lane & 1) * 16; // 0 or 16 bit shift inside uint32
     const int g_idx = lane >> 3;      // 0..3 (per-32-dim scale index)
 
-    const int n_valid = valid_rows ? min(M_TILE, max(0, *valid_rows - row_off)) : M_TILE;
-    if (n_valid <= 0) return;
-
     const int pos0 = (*d_pos) + row_off;
+    const int n_valid = min(M_TILE, kTcMinPos - pos0);
+    if (n_valid <= 0) return;
     const int last = pos0 + n_valid - 1;
     constexpr float kScale = 0.08838834764831845f;
 
@@ -421,52 +286,309 @@ __global__ void gl_attn_full_q4_kernel(
                 l += f * sl[w][r];
                 a.x += f * sv.x; a.y += f * sv.y; a.z += f * sv.z; a.w += f * sv.w;
             }
-            const size_t out_at = ((size_t)r * kHeads + h) * kAttnSplits + split;
-            reinterpret_cast<float4*>(part_o + out_at * kHeadDim)[lane] = a;
-            if (lane == 0) { part_ml[out_at * 2] = m; part_ml[out_at * 2 + 1] = l; }
+            gl_put_attn_partial(part_o, part_ml, r, h, split, a, m, l);
         }
         __syncthreads();
     }
 }
 
-// Merge kAttnSplits partials -> attn_out[row_off + r, h, 128]. Grid: dim3(kHeads, M_TILE), 128 threads.
-__global__ void gl_attn_reduce_kernel(
-    const float* __restrict__ part_o,
-    const float* __restrict__ part_ml,
-    float* __restrict__       attn_out,
-    int                       row_off,
-    const int* __restrict__   valid_rows) {
-    const int r = blockIdx.y;
-    if (valid_rows && (row_off + r) >= *valid_rows) return;
-    const int h = blockIdx.x;
-    const int d = threadIdx.x;
-    const size_t base = ((size_t)r * kHeads + h) * kAttnSplits;
-    float m = -1e30f, l = 0.0f, a = 0.0f;
-    #pragma unroll
-    for (int s = 0; s < kAttnSplits; ++s) {
-        if (part_ml[(base + s) * 2 + 1] > 0.0f) m = fmaxf(m, part_ml[(base + s) * 2]);
-    }
-    #pragma unroll
-    for (int s = 0; s < kAttnSplits; ++s) {
-        const float ls = part_ml[(base + s) * 2 + 1];
-        if (ls > 0.0f) {
-            const float f = expf(part_ml[(base + s) * 2] - m);
-            l += f * ls;
-            a += f * part_o[(base + s) * kHeadDim + d];
-        }
-    }
-    attn_out[((size_t)(row_off + r) * kHeads + h) * kHeadDim + d] = (l > 0.0f) ? (a / l) : 0.0f;
+// =============================================================================
+// 2. FP16 Tensor Core Split-K attention: the whole wide prefill, and decode rows from kTcMinPos on.
+//    16 query heads share one KV head, so one warp holds {1 row, 16 heads} as an m16n8k16 A operand and a block of 8 warps
+//    reuses each 16-key tile for 128 queries: S = Q K^T (16 MMAs), softmax in registers, O += P V (16 MMAs).
+//    The score fragment already is the A operand of the second product, so S never leaves the registers.
+//    Grid: x = row group (8 rows) * 2 + KV head, y = split; 256 threads. Neighbours read the same keys (L2 hits).
+//    Decode switches at kTcMinPos, where the FP32 kernels start to cost milliseconds per round (~18 at 120K). The kernel is
+//    picked by a row's own position, so all verify widths still agree bit for bit.
+//    PRECISE (decode) loses nothing to FP16: Q4_0 K / V enter as integers, their scales are applied in FP32 (K) or
+//    folded into P (V), and Q and P are split into a high and a low FP16 part. The wide prefill rounds each operand once
+//    and, on Q4_0 layers, takes S from INT8 products (4x the FP16 -> FP32 rate): Q gets one scale per head and 32 dims.
+// =============================================================================
+struct GlAttnTc {
+    const float    *q;            // [rows, 4096]
+    const half     *swa_k, *swa_v; // [kSwaRing, 2, 128]
+    const uint32_t *kq, *vq;      // [max_seq, 2, 16]
+    const half     *ks, *vs;      // [max_seq, 2, 4]
+    float          *part_o;       // [rows, 32, splits, 128]
+    float          *part_ml;      // [rows, 32, splits, 2]
+    const int      *d_pos;
+    const int      *valid_rows;   // nullptr: all rows
+    int             rows, splits;
+    int             min_pos;      // rows in front of this position belong to gl_attn_full_q4_kernel
+};
+
+// SMEM tiles are blocks of 64 words (8 lanes-groups x 4 x one 8-byte B operand) padded to 66: loads stay conflict-free with
+// immediate offsets, and the rotation spreads the transposed stores over the banks.
+constexpr int kTcPad = 66;
+
+__device__ __forceinline__ uint32_t gl_h2(float a, float b) {
+    const half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+// What gl_h2(a, b) lost, as FP16 again
+__device__ __forceinline__ uint32_t gl_h2_rest(float a, float b, uint32_t hi) {
+    const float2 h = __half22float2(*reinterpret_cast<const half2*>(&hi));
+    return gl_h2(a - h.x, b - h.y);
 }
 
-// Tap residual hidden state for DFlash2 context: taps[m, slot, kH] = h[m, kH].
-// Grid: dim3(kH / 256 = 26, M), 256 threads.
-__global__ void gl_tap_kernel(
-    const float* __restrict__ h, float* __restrict__ taps,
-    int slot, const int* __restrict__ valid_rows) {
-    const int m = blockIdx.y;
-    if (valid_rows && m >= *valid_rows) return;
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    taps[((size_t)m * 5 + slot) * kH + c] = h[(size_t)m * kH + c];
+template <bool FULL, bool PRECISE = false>
+__global__ __launch_bounds__(256, PRECISE ? 1 : 2)
+void gl_attn_tc_kernel(GlAttnTc a) {
+    constexpr bool Q8 = FULL && !PRECISE;                   // INT8 scores: Q4 keys are integers already
+    constexpr int kParts = PRECISE ? 2 : 1, kGrp = PRECISE && FULL ? 4 : 1; // operand halves, separately scaled 32-dim groups
+    constexpr int kAhead = PRECISE ? 2 : 1; // key tiles in flight
+    const int kh = blockIdx.x & 1, row0 = (blockIdx.x >> 1) * 8, split = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t4 = lane & 3;
+    const int rows = a.valid_rows ? min(a.rows, *a.valid_rows) : a.rows;
+    const int  row    = row0 + warp;
+    const int  base   = *a.d_pos, qp = base + row;
+    const int  last   = base + min(row0 + 8, rows) - 1;
+    if (row0 >= rows || last < a.min_pos) return;
+    const bool active = row < rows && qp >= a.min_pos;
+    const int  first  = FULL ? 0 : max(0, base + row0 - (kWindow - 1));
+    constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128)
+    constexpr float kLogP  = 6.931471805599453f;   // probabilities are scaled by 1024 to stay clear of FP16 subnormals
+
+    __shared__ __align__(8) uint32_t sk[2][16 * kTcPad]; // [n-tile * 8 + k-tile][key & 7][t][2]
+    __shared__ __align__(8) uint32_t sv[2][16 * kTcPad]; // [dim >> 3][dim & 7][t][2], two keys per word
+
+    __shared__ __align__(16) float ssc[2][FULL ? 16 : 1][8]; // {ks[4], vs[4]} per key
+
+    uint32_t q[8][4], ql[PRECISE ? 8 : 1][4]; // Q8: q[group * 2 + {k 0-15, k 16-31}][{0, 1}]
+    float qs[Q8 ? 4 : 1][2];                  // Q8: scale per 32 dims of heads g, g + 8
+    if (active) {
+        const float* qa = a.q + (size_t)row * kQDim + (kh * 16 + grp) * kHeadDim + t4 * 2;
+        if constexpr (Q8) {
+            // m16n8k32 A fragment: row g / g + 8, bytes k = 4t..4t+3 and 16 + 4t..: one scale per row and 32 dims
+            const float* qb = a.q + (size_t)row * kQDim + (kh * 16 + grp) * kHeadDim + t4 * 4;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float4 x = *reinterpret_cast<const float4*>(qb + g * 32 + r * 8 * kHeadDim);
+                    const float4 y = *reinterpret_cast<const float4*>(qb + g * 32 + 16 + r * 8 * kHeadDim);
+                    const float u[4] = {x.x, x.y, x.z, x.w}, w[4] = {y.x, y.y, y.z, y.w};
+                    float mx = fmaxf(gl_amax4(u), gl_amax4(w));
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                    mx = fmaxf(fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2)), 1e-12f);
+                    qs[g][r] = mx * (kScale / 127.0f);
+                    const float iq = 127.0f / mx;
+                    uint32_t pu = 0u, pw = 0u;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        pu |= (uint32_t)(__float2int_rn(u[i] * iq) & 255) << (i * 8);
+                        pw |= (uint32_t)(__float2int_rn(w[i] * iq) & 255) << (i * 8);
+                    }
+                    q[g * 2][r] = pu; q[g * 2 + 1][r] = pw;
+                }
+            }
+        } else
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) { // {head g, g + 8} x {dims 2t, 2t + 8}
+                const float2 v = *reinterpret_cast<const float2*>(qa + k * 16 + (i >> 1) * 8 + (i & 1) * 8 * kHeadDim);
+                q[k][i] = gl_h2(v.x * kScale, v.y * kScale);
+                if constexpr (PRECISE) ql[k][i] = gl_h2_rest(v.x * kScale, v.y * kScale, q[k][i]);
+            }
+        }
+    }
+
+    float o[16][4] = {};
+    float mx0 = -1e30f, mx1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+
+    // Each lane carries 8 dims of one key: lanes 0-15 key 2 * warp, lanes 16-31 key 2 * warp + 1.
+    const int word = lane & 15, ki = warp * 2 + (lane >> 4);
+    struct Raw { uint4 k, v; };
+    auto load = [&](int tile) {
+        Raw r;
+        uint4 &rk = r.k, &rv = r.v;
+        const int p = tile * 16 + ki;
+        if constexpr (FULL) {
+            const size_t at = (size_t)p * kKvHeads + kh;
+            rk.x = __ldg(a.kq + at * 16 + word);
+            rv.x = __ldg(a.vq + at * 16 + word);
+            rk.y = __ldg(reinterpret_cast<const uint16_t*>(a.ks) + at * 4 + (word >> 2));
+            rv.y = __ldg(reinterpret_cast<const uint16_t*>(a.vs) + at * 4 + (word >> 2));
+        } else {
+            const size_t at = ((size_t)(p % kSwaRing) * kKvHeads + kh) * kHeadDim + word * 8;
+            rk = __ldg(reinterpret_cast<const uint4*>(a.swa_k + at));
+            rv = __ldg(reinterpret_cast<const uint4*>(a.swa_v + at));
+        }
+        return r;
+    };
+    auto unpack = [&](const uint4& r, uint32_t (&h)[4]) {
+        if constexpr (FULL) {
+            const uint16_t sb = (uint16_t)r.y;
+            const float    sc = PRECISE ? 1.0f : __half2float(*reinterpret_cast<const half*>(&sb));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                h[j] = gl_h2((float)((int)((r.x >> (j * 8)) & 15u) - 8) * sc, (float)((int)((r.x >> (j * 8 + 4)) & 15u) - 8) * sc);
+            }
+        } else {
+            h[0] = r.x; h[1] = r.y; h[2] = r.z; h[3] = r.w;
+        }
+    };
+    auto park = [&](int buf, const Raw& r) {
+        uint32_t h[4];
+        if constexpr (FULL) {
+            if ((word & 3) == 0) {
+                const uint16_t ks = (uint16_t)r.k.y, vs = (uint16_t)r.v.y;
+                ssc[buf][ki][word >> 2]       = __half2float(*reinterpret_cast<const half*>(&ks));
+                ssc[buf][ki][(word >> 2) + 4] = __half2float(*reinterpret_cast<const half*>(&vs));
+            }
+        }
+        if constexpr (Q8) {
+            // INT8 B operand: [n-tile * 4 + group][key & 7][t][{k 4t, k 16 + 4t}]
+            uint32_t* pk = sk[buf] + ((ki >> 3) * 4 + (word >> 2)) * kTcPad + (ki & 7) * 8 + (word & 1) * 4 + ((word >> 1) & 1);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t n = r.k.x >> (j * 16); // 4 nibbles -> 4 signed bytes (value - 8)
+                const uint32_t b = (n & 0xfu) | ((n & 0xf0u) << 4) | ((n & 0xf00u) << 8) | ((n & 0xf000u) << 12);
+                pk[j * 2] = ((b | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            }
+        } else {
+            unpack(r.k, h);
+            uint32_t* pk = sk[buf] + ((ki >> 3) * 8 + (word >> 1)) * kTcPad + (ki & 7) * 8 + (word & 1);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) pk[j * 2] = h[j];
+        }
+        unpack(r.v, h);
+        // Trade half of the dims with the lane that holds the other key of the pair, then store {even key, odd key} words.
+        const bool odd = lane >= 16;
+        uint32_t* pv = sv[buf] + word * kTcPad + (odd ? 32 : 0) + (warp & 3) * 2 + (warp >> 2);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, odd ? h[j] : h[j + 2], 16);
+            const uint32_t own   = odd ? h[j + 2] : h[j];
+            const uint32_t e = odd ? other : own, d = odd ? own : other;
+            pv[j * 16]     = __byte_perm(e, d, 0x5410);
+            pv[j * 16 + 8] = __byte_perm(e, d, 0x7632);
+        }
+    };
+
+    // First tile >= first / 16 that belongs to this split
+    int tile = first >> 4;
+    tile += (split - tile % a.splits + a.splits) % a.splits;
+    const int tile_end = last >> 4;
+    int buf = 0;
+    Raw ahead[kAhead];
+    #pragma unroll
+    for (int i = 0; i < kAhead; ++i) if (tile + i * a.splits <= tile_end) ahead[i] = load(tile + i * a.splits);
+    if (tile <= tile_end) park(0, ahead[0]);
+    for (; tile <= tile_end; tile += a.splits, buf ^= 1) {
+        const bool more = tile + a.splits <= tile_end;
+        #pragma unroll
+        for (int i = 0; i + 1 < kAhead; ++i) ahead[i] = ahead[i + 1];
+        if (tile + kAhead * a.splits <= tile_end) ahead[kAhead - 1] = load(tile + kAhead * a.splits);
+        __syncthreads();
+        if (active) {
+            float s[2][4] = {};
+            const uint32_t* pk = sk[buf] + lane * 2;
+            if constexpr (Q8) {
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const float4 c0 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2]), c1 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2 + 1]);
+                    const float ks0[4] = {c0.x, c0.y, c0.z, c0.w}, ks1[4] = {c1.x, c1.y, c1.z, c1.w};
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const uint2 b = *reinterpret_cast<const uint2*>(pk + (n * 4 + g) * kTcPad);
+                        int d[4] = {};
+                        gl_mma_m16n8k32_s8(d, q[g * 2][0], q[g * 2][1], q[g * 2 + 1][0], q[g * 2 + 1][1], b.x, b.y);
+                        s[n][0] += (float)d[0] * qs[g][0] * ks0[g]; s[n][1] += (float)d[1] * qs[g][0] * ks1[g];
+                        s[n][2] += (float)d[2] * qs[g][1] * ks0[g]; s[n][3] += (float)d[3] * qs[g][1] * ks1[g];
+                    }
+                }
+            } else
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                #pragma unroll
+                for (int g = 0; g < kGrp; ++g) {
+                    float d[4] = {};
+                    #pragma unroll
+                    for (int k = g * (8 / kGrp); k < (g + 1) * (8 / kGrp); ++k) {
+                        const uint2 b = *reinterpret_cast<const uint2*>(pk + (n * 8 + k) * kTcPad);
+                        gl_mma_m16n8k16_f16(d[0], d[1], d[2], d[3], q[k][0], q[k][1], q[k][2], q[k][3], b.x, b.y);
+                        if constexpr (PRECISE) gl_mma_m16n8k16_f16(d[0], d[1], d[2], d[3], ql[k][0], ql[k][1], ql[k][2], ql[k][3], b.x, b.y);
+                    }
+                    const int key = n * 8 + t4 * 2;
+                    const float c0 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key : 0][g] : 1.0f, c1 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key + 1 : 0][g] : 1.0f;
+                    s[n][0] += d[0] * c0; s[n][1] += d[1] * c1; s[n][2] += d[2] * c0; s[n][3] += d[3] * c1;
+                }
+            }
+            const int p0 = tile * 16;
+            if (p0 + 15 > qp || (!FULL && p0 <= qp - kWindow)) {
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int p = p0 + n * 8 + t4 * 2 + i;
+                        if (p > qp || (!FULL && p <= qp - kWindow)) s[n][i] = s[n][i + 2] = -3e30f;
+                    }
+                }
+            }
+            float m0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
+            float m1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+            #pragma unroll
+            for (int x = 1; x <= 2; x <<= 1) {
+                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, x));
+                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, x));
+            }
+            if (__any_sync(0xffffffffu, m0 > mx0 || m1 > mx1)) {
+                const float f0 = m0 > mx0 ? expf(mx0 - m0) : 1.0f, f1 = m1 > mx1 ? expf(mx1 - m1) : 1.0f;
+                #pragma unroll
+                for (int n = 0; n < 16; ++n) { o[n][0] *= f0; o[n][1] *= f0; o[n][2] *= f1; o[n][3] *= f1; }
+                l0 *= f0; l1 *= f1;
+                mx0 = fmaxf(mx0, m0); mx1 = fmaxf(mx1, m1);
+            }
+            float e[2][4];
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                e[n][0] = expf(s[n][0] - mx0 + kLogP); e[n][1] = expf(s[n][1] - mx0 + kLogP);
+                e[n][2] = expf(s[n][2] - mx1 + kLogP); e[n][3] = expf(s[n][3] - mx1 + kLogP);
+                l0 += e[n][0] + e[n][1]; l1 += e[n][2] + e[n][3];
+            }
+            const uint32_t* pv = sv[buf] + lane * 2;
+            #pragma unroll
+            for (int g = 0; g < kGrp; ++g) {
+                uint32_t pa[kParts][4]; // {row g, row g + 8} x {keys 2t, 2t + 8}
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int   n = i >> 1, r = (i & 1) * 2, key = n * 8 + t4 * 2;
+                    const float c0 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key : 0][4 + g] : 1.0f, c1 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key + 1 : 0][4 + g] : 1.0f;
+                    const float x0 = e[n][r] * c0, x1 = e[n][r + 1] * c1;
+                    pa[0][i] = gl_h2(x0, x1);
+                    if constexpr (PRECISE) pa[kParts - 1][i] = gl_h2_rest(x0, x1, pa[0][i]);
+                }
+                #pragma unroll
+                for (int n = g * (16 / kGrp); n < (g + 1) * (16 / kGrp); ++n) {
+                    const uint2 b = *reinterpret_cast<const uint2*>(pv + n * kTcPad);
+                    #pragma unroll
+                    for (int h = 0; h < kParts; ++h)
+                        gl_mma_m16n8k16_f16(o[n][0], o[n][1], o[n][2], o[n][3], pa[h][0], pa[h][1], pa[h][2], pa[h][3], b.x, b.y);
+                }
+            }
+        }
+        if (more) park(buf ^ 1, ahead[0]);
+    }
+    if (!active) return;
+    #pragma unroll
+    for (int x = 1; x <= 2; x <<= 1) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, x);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, x);
+    }
+    const size_t at0 = ((size_t)row * kHeads + kh * 16 + grp) * a.splits + split, at1 = at0 + (size_t)8 * a.splits;
+    float2* p0 = reinterpret_cast<float2*>(a.part_o + at0 * kHeadDim) + t4;
+    float2* p1 = reinterpret_cast<float2*>(a.part_o + at1 * kHeadDim) + t4;
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        p0[n * 4] = make_float2(o[n][0], o[n][1]);
+        p1[n * 4] = make_float2(o[n][2], o[n][3]);
+    }
+    if (t4 == 0) {
+        *reinterpret_cast<float2*>(a.part_ml + at0 * 2) = make_float2(mx0, l0);
+        *reinterpret_cast<float2*>(a.part_ml + at1 * 2) = make_float2(mx1, l1);
+    }
 }
 
 } // namespace ember::glimmer

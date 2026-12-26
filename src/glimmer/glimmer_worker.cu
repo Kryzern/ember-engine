@@ -3,12 +3,12 @@
 // Features:
 //   - All 52 dense layers + lm_head in one contiguous VRAM arena; embed_tokens (2.51 GiB BF16)
 //     in CUDA-mapped pinned host RAM (0 VRAM); vision tower skipped (lazy vision)
-//   - Pure-VRAM hybrid KV cache: 39 lossless FP16 sliding-window (2048) rings + 13 global NoPE Q4_0
+//   - Pure-VRAM hybrid KV cache: 39 lossless FP16 sliding-window rings (2048 + one prefill chunk) + 13 global NoPE Q4_0
 //   - Native EXL3 DFlash-2 block-16 speculative decoding (~1.35 GiB VRAM + 197 MiB host codebooks)
 //     with throughput-optimal verification widths (2, 4, 8, 12, 16) and exact greedy + stochastic rejection sampling
-//   - Wide INT8 Tensor Core (m16n8k32) EXL3 batched prefill (W=256, TOK=64)
+//   - Wide INT8 Tensor Core (m16n8k32) EXL3 batched prefill (256 rows per graph) with FP16 Tensor Core attention
 //   - Native GPU Top-64 sampler (matches Glimmer's default top_k=64) + exact host fallback
-//   - Commands: GEN, GENS, GENX, SCORE, PROFILE, QUIT
+//   - Commands: GEN, GENS, GENX, SCORE, PROFILE, KPROF, DFSET, QUIT
 
 #include "glimmer_loader.hpp"
 #include "glimmer_kernels.cuh"
@@ -61,13 +61,6 @@ __global__ void gl_begin_draft_kernel(int32_t* d_df_toks, int32_t tok0, int32_t*
     d_df_toks[0] = tok0; *d_df_pos = df_pos;
 }
 
-// Copy row (valid - 1) of h_m [M, kH] into h_out [1, kH] (used at end of wide prefill)
-__global__ void gl_copy_last_row_kernel(const float* __restrict__ h_m, float* __restrict__ h_out, const int* __restrict__ d_valid) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    const int last = max(0, (*d_valid) - 1);
-    h_out[c] = h_m[(size_t)last * kH + c];
-}
-
 struct GlimmerRunner {
     GlimmerExl3Model model;
     GlimmerHybridKv  kv;
@@ -103,33 +96,30 @@ struct GlimmerRunner {
     int     queued_pos   = 0;
 
     static constexpr int kMaxVer  = 16;   // DFlash2 block_size = 16
-    static constexpr int kTapWide = 64;   // Wide prefill tap chunk when warming DFlash2 KV
 
     // Activation & workspace buffers (shared between decode/verify and wide prefill!)
     std::vector<void*> allocs;
     size_t scratch_vram = 0;
 
-    // d_overlay is one arena of [2, kWideM, kI] floats; everything marked (ov) lives inside it (see bind_overlay).
+    // d_overlay is one arena shared by every stage; everything marked (ov) lives inside it (see bind_overlay).
     float   *d_overlay  = nullptr;
+    size_t   ov_front   = 0;       // floats in front of d_logits_m: decode scratch or DFlash2 scratch
     float   *d_h_m      = nullptr; // [kWideM, kH]     residual stream
-    float   *d_q_m      = nullptr; // (ov) [kWideM, kQDim]
-    float   *d_k_m      = nullptr; // (ov) [kWideM, kKvDim]
-    float   *d_v_m      = nullptr; // (ov) [kWideM, kKvDim]
-    float   *d_ag_m     = nullptr; // (ov) [kWideM, kQDim]  attention output gate
-    float   *d_ao_m     = nullptr; // (ov) [kWideM, kQDim]  attention SDPA output
-    float   *d_sub_m    = nullptr; // (ov) [kWideM, kH]     o_proj / down_proj output
-    float   *d_part     = nullptr; // (ov) [kPartFloats]    decode split-K partials (same place as d_sub_m)
-    float   *d_mg_m     = nullptr; // (ov) [kWideM, kI]     MLP gate
-    float   *d_mu_m     = nullptr; // (ov) [kWideM, kI]     MLP up
-    float   *d_xn_m     = nullptr; // (ov) [kWideM, kH]     normed projection input
     float   *d_logits_m = nullptr; // (ov) [kMaxVer, lm_head_n]
+    // decode / verify
+    float   *d_q_m      = nullptr; // (ov) [kMaxVer, kQDim]
+    float   *d_part     = nullptr; // (ov) [kPartFloats]    split-K partials
+    float   *d_part_o   = nullptr; // (ov) [kMaxVer, kHeads, kTcSplits, kHeadDim] attention partials
+    float   *d_part_ml  = nullptr; // (ov) [kMaxVer, kHeads, kTcSplits, 2]
     half    *d_xrot_h   = nullptr; // [max(kMaxVer*kI, 4*kMaxVer*kH)] FP16 rotated input (holds 4x [16,6656]!)
     int8_t  *d_xq_wide  = nullptr; // [kWideM, kI]     INT8 rotated input for wide prefill
-    float   *d_xs_wide  = nullptr; // [kWideM, kI/512] INT8 segment scales
-    float   *d_taps_m   = nullptr; // [kTapWide, 5 * kH] (only allocated if use_df -> 8.1 MiB)
+    float   *d_xs_wide  = nullptr; // [kXsRows, kWideM] INT8 scale tables
+    float   *d_taps_m   = nullptr; // [kMaxVer, 5 * kH] taps (verify) or [kWideM, kH] accumulated fc output (wide prefill)
 
     int sm_count = 70;
 
+    static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
+    static constexpr int    kXsRows = 5 * kXs13;
     // Partials of one stage at a time: {q,k,v,gate} | o | {gate,up} | down
     static constexpr int    kMaxSplitGu = 2;
     static constexpr size_t kPartFloats = (size_t)kMaxVer * std::max({kMaxSplit * (2 * kQDim + 2 * kKvDim), kMaxSplit * kH, kMaxSplitGu * 2 * kI});
@@ -160,8 +150,8 @@ struct GlimmerRunner {
     // CUDA Graphs
     cudaGraphExec_t ex_step1        = nullptr;
     cudaGraphExec_t ex_ver[kNumVer]   = {};     // kVerWidths
-    cudaGraphExec_t ex_wide         = nullptr; // W = kWideM, no taps
-    cudaGraphExec_t ex_wide_tap     = nullptr; // W = 64, with DFlash2 taps
+    cudaGraphExec_t ex_wide         = nullptr; // kWideM rows
+    cudaGraphExec_t ex_wide_tap     = nullptr; // kWideM rows + DFlash2 context K/V
     cudaGraphExec_t ex_df_draft     = nullptr;
     cudaGraphExec_t ex_df_ctx[kNumCtx] = {};    // kCtxWidths
 
@@ -192,28 +182,25 @@ struct GlimmerRunner {
         return -1;
     }
 
-    // Overlay layout (floats), W = kWideM:
-    //   attention:  | q k v gate attn_out | sub or decode partials | .. | xn       | logits |
-    //   MLP:        | mlp_gate [W, kI]                                  | mlp_up [W, kI]     |
-    // Wide prefill: xn is only read by input rotations, and the last one (up_proj) runs before mlp_up is written; sub is
-    // written after its stage's inputs were rotated into d_xq_wide. Decode touches only q, partials and logits, which
-    // are disjoint. Logits never outlive the next wide prefill.
-    bool bind_overlay() {
-        size_t at = 0;
-        auto take = [&](float*& p, size_t n) { p = d_overlay + at; at += n; };
-        const size_t W = kWideM, half_sz = W * kI;
-        take(d_q_m, W * kQDim); take(d_k_m, W * kKvDim); take(d_v_m, W * kKvDim);
-        take(d_ag_m, W * kQDim); take(d_ao_m, W * kQDim);
-        d_part = d_overlay + at;
-        if (at + kPartFloats > half_sz) return false;
-        take(d_sub_m, W * kH);
-        if (at > half_sz) return false;
-        d_mg_m = d_overlay;
-        d_mu_m = d_overlay + half_sz;
-        at = half_sz;
-        take(d_xn_m, W * kH);
-        take(d_logits_m, (size_t)kMaxVer * lm_head_n);
-        return at <= 2 * half_sz;
+    // Overlay layout (floats):
+    //   decode:       | q | split-K partials | attention partials | logits |      DFlash2 scratch | logits |
+    //   wide prefill: see the offsets in record_wide_prefill (logits never outlive the next wide prefill)
+    static constexpr size_t kAttnSlots = (size_t)kMaxVer * kHeads * kTcSplits;
+    size_t overlay_front() const {
+        const size_t dec = (size_t)kMaxVer * kQDim + kPartFloats + kAttnSlots * (kHeadDim + 2);
+        return (std::max(dec, use_df ? GlimmerDFlash2::scratch_floats() : 0) + 255) & ~(size_t)255;
+    }
+    size_t overlay_floats() const {
+        const size_t wide = std::max((size_t)kWideM * kI, use_df ? GlimmerDFlash2::kWideCtxFloats : 0);
+        return std::max(wide, overlay_front() + (size_t)kMaxVer * lm_head_n);
+    }
+    void bind_overlay() {
+        ov_front   = overlay_front();
+        d_q_m      = d_overlay;
+        d_part     = d_q_m + (size_t)kMaxVer * kQDim;
+        d_part_o   = d_part + kPartFloats;
+        d_part_ml  = d_part_o + kAttnSlots * kHeadDim;
+        d_logits_m = d_overlay + ov_front;
     }
 
     bool bind_exl3(Exl3Linear& dst, const std::string& pfx) {
@@ -232,7 +219,7 @@ struct GlimmerRunner {
     }
 
     bool init(const std::string& model_dir, int max_ctx) {
-        max_seq = max_ctx;
+        max_seq = (max_ctx + 15) & ~15; // attention reads whole 16-key tiles
         if (!load_glimmer_exl3_model(model_dir, model)) return false;
         cudaStreamCreate(&stream);
         int dev = 0;
@@ -299,10 +286,10 @@ struct GlimmerRunner {
         // Allocate scratch buffers
         bool ok =
             dev_alloc(d_h_m,      (size_t)kWideM * kH) &&
-            dev_alloc(d_overlay,  (size_t)2 * kWideM * kI) && bind_overlay() &&
+            dev_alloc(d_overlay,  overlay_floats()) &&
             dev_alloc(d_xrot_h,   (size_t)kMaxVer * 4 * kH) && // 4*6656=26624 >= kI=19968 (852 KB total!)
             dev_alloc(d_xq_wide,  (size_t)kWideM * kI) &&
-            dev_alloc(d_xs_wide,  (size_t)kWideM * (kI / kQSeg)) &&
+            dev_alloc(d_xs_wide,  (size_t)kWideM * kXsRows) &&
             dev_alloc(d_toks,     kWideM) &&
             dev_alloc(d_pos,      1) &&
             dev_alloc(d_df_pos,   1) &&
@@ -317,9 +304,10 @@ struct GlimmerRunner {
             dev_alloc(d_tk_i,     (size_t)kMaxVer * kTopKMax) &&
             dev_alloc(d_last,     kVocab) &&
             dev_alloc(d_df_toks,  kMaxVer);
-        // DFlash2 scratch lives in the first half of the overlay: never live across graphs, and disjoint from d_logits_m
-        if (ok && use_df) ok = dev_alloc(d_taps_m, (size_t)kTapWide * kDfTapDim) &&
-                               df.bind_scratch(d_overlay, (size_t)kWideM * kI, static_cast<const uint16_t*>(model.host_embd_pinned), sm_count);
+        if (ok) bind_overlay();
+        // DFlash2 scratch lives in the front of the overlay: never live across graphs, and disjoint from d_logits_m
+        if (ok && use_df) ok = dev_alloc(d_taps_m, std::max((size_t)kMaxVer * kDfTapDim, (size_t)kWideM * kDfH)) &&
+                               df.bind_scratch(d_overlay, ov_front, static_cast<const uint16_t*>(model.host_embd_pinned), sm_count);
         if (!ok) {
             std::fprintf(stderr, "[GLIMMER] Scratch allocation failed (%.1f MiB requested)\n", scratch_vram / 1048576.0);
             return false;
@@ -346,12 +334,6 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     // Core Forward Pass Recording (M = 1, 2, 4, 8, 12, 16)
     // -------------------------------------------------------------------------
-    template <int M>
-    void record_exl3_m(const Exl3Linear& W, const float* in, float* out, int K, int N, int split_k = 1) {
-        gl_exl3_rot_in_f16_kernel<<<dim3(K / 128, M), 32, 0, stream>>>(in, W.suh, d_xrot_h, K, nullptr);
-        launch_gl_exl3_mma<M>(stream, W, d_xrot_h, out, K, N, split_k, nullptr, d_part, sm_count);
-    }
-
     int split_attn() const { return gl_pick_split(2 * kQDim + 2 * kKvDim, sm_count); }
     int split_sub()  const { return gl_pick_split(kH, sm_count); }
     int split_gu()   const { return gl_pick_split(2 * kI, sm_count, kMaxSplitGu); }
@@ -402,38 +384,62 @@ struct GlimmerRunner {
         a.split = split_attn(); a.rows = M;
         a.q_out = d_q_m;
         a.d_pos = d_pos;
+        prep_launch(ly, a, M);
+    }
+    void prep_launch(const LayerPtrs& ly, GlQkvPrep& a, int rows) {
+        const dim3 grid(kHeads + kKvHeads, rows);
         if (!ly.is_full) {
             const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
-            a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off; a.ring_mask = kSwaRingMask;
-            gl_qkv_prep_kernel<false><<<dim3(kHeads + kKvHeads, M), 32, 0, stream>>>(a);
+            a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off; a.ring = kSwaRing;
+            gl_qkv_prep_kernel<false><<<grid, 32, 0, stream>>>(a);
         } else {
             const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
             const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
             a.full_kq = kv.d_full_kq + q_off; a.full_vq = kv.d_full_vq + q_off;
             a.full_ks = kv.d_full_ks + s_off; a.full_vs = kv.d_full_vs + s_off;
-            gl_qkv_prep_kernel<true><<<dim3(kHeads + kKvHeads, M), 32, 0, stream>>>(a);
+            gl_qkv_prep_kernel<true><<<grid, 32, 0, stream>>>(a);
         }
     }
 
-    // Split-K FlashDecoding, at most 8 query rows per launch
+    // Tensor Core attention for any number of rows; `rows` is also the stride of the partials
+    void launch_attn_tc(const LayerPtrs& ly, const float* q, float* po, float* pml, int rows, int splits, const int* valid) {
+        GlAttnTc a{};
+        a.q = q; a.part_o = po; a.part_ml = pml; a.d_pos = d_pos; a.valid_rows = valid; a.rows = rows; a.splits = splits;
+        a.min_pos = valid ? 0 : kTcMinPos;
+        const dim3 grid((rows + 7) / 8 * kKvHeads, splits);
+        if (!ly.is_full) {
+            const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
+            a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off;
+            if (valid) gl_attn_tc_kernel<false><<<grid, 256, 0, stream>>>(a);       // wide prefill
+            else       gl_attn_tc_kernel<false, true><<<grid, 256, 0, stream>>>(a); // decode
+        } else {
+            const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
+            const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
+            a.kq = kv.d_full_kq + q_off; a.vq = kv.d_full_vq + q_off;
+            a.ks = kv.d_full_ks + s_off; a.vs = kv.d_full_vs + s_off;
+            if (valid) gl_attn_tc_kernel<true><<<grid, 256, 0, stream>>>(a);       // wide prefill
+            else       gl_attn_tc_kernel<true, true><<<grid, 256, 0, stream>>>(a); // decode
+        }
+    }
+
+    // Split-K FlashDecoding, at most 8 query rows per launch; rows from kTcMinPos on switch to Tensor Cores
     template <int M>
     void step_attn(const LayerPtrs& ly) {
         constexpr int kTile = (M > 8) ? 8 : M;
-        for (int r0 = 0; r0 < M; r0 += kTile) {
-            float* po  = kv.d_part_o  + (size_t)r0 * kHeads * kAttnSplits * kHeadDim;
-            float* pml = kv.d_part_ml + (size_t)r0 * kHeads * kAttnSplits * 2;
+        const size_t off   = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
+        const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16, s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
+        for (int r0 = 0; r0 < M; r0 += kTile) { // M = 12: the second tile also computes 4 unused rows
+            float* po  = d_part_o  + (size_t)r0 * kHeads * kTcSplits * kHeadDim;
+            float* pml = d_part_ml + (size_t)r0 * kHeads * kTcSplits * 2;
             if (!ly.is_full) {
-                const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
                 gl_attn_swa_fp16_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                    d_q_m, kv.d_swa_k + off, kv.d_swa_v + off, po, pml, d_pos, r0, nullptr);
+                    d_q_m, kv.d_swa_k + off, kv.d_swa_v + off, po, pml, d_pos, r0);
             } else {
-                const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
-                const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
                 gl_attn_full_q4_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                    d_q_m, kv.d_full_kq + q_off, kv.d_full_ks + s_off, kv.d_full_vq + q_off, kv.d_full_vs + s_off,
-                    po, pml, d_pos, r0, nullptr);
+                    d_q_m, kv.d_full_kq + q_off, kv.d_full_ks + s_off, kv.d_full_vq + q_off, kv.d_full_vs + s_off, po, pml, d_pos, r0);
             }
         }
+        launch_attn_tc(ly, d_q_m, d_part_o, d_part_ml, M, kTcSplits, nullptr);
     }
 
     // Attention merge * sigmoid(gate) -> o_proj partials
@@ -441,8 +447,8 @@ struct GlimmerRunner {
     void step_gate_rot(const LayerPtrs& ly) {
         const int sp = split_attn();
         gl_attn_merge_gate_rot_kernel<<<dim3(kHeads, M), 32, 0, stream>>>(
-            kv.d_part_o, kv.d_part_ml, d_part + (size_t)sp * M * (kQDim + 2 * kKvDim),
-            ly.attn_gate.svh, ly.o.suh, d_xrot_h, kAttnSplits, sp, M);
+            d_part_o, d_part_ml, d_part + (size_t)sp * M * (kQDim + 2 * kKvDim),
+            ly.attn_gate.svh, ly.o.suh, d_xrot_h, kTcSplits, sp, M);
     }
 
     template <int M>
@@ -502,73 +508,114 @@ struct GlimmerRunner {
     }
 
     // -------------------------------------------------------------------------
-    // Wide Batched INT8 Tensor-Core Prefill Recording (W = kWideM or W = 64 with taps)
+    // Wide Batched INT8 Tensor-Core Prefill Recording (kWideM rows, *d_valid of them used)
     // -------------------------------------------------------------------------
-    template <int W_MAX, bool DO_TAPS>
+    // Overlay offsets in units of kWideM floats. Stages overlap wherever the older data is already consumed:
+    //   qkvg: | gate 4096 | Q 4096 | q k v partials 4608 | .. | x[4] INT8 (6656) |     attention partials reuse q k v + x
+    //   o:    | partials 6656 |      MLP: | gate, up partials (half) 19968 |      down: | partials 2 * 6656 |
+    static constexpr size_t kOvGate = 0, kOvQ = kQDim, kOvQkv = 2 * kQDim, kOvX4 = 2 * kH;
+    static_assert(kOvQkv + kQDim + 2 * kKvDim <= kOvX4 && kOvX4 + kH <= kI && kOvQkv + kWideSplits * (kQDim + 2 * kHeads) <= kI);
+    static constexpr int kWideSplitO = 1, kWideSplitDown = 2;
+    static_assert(kWideSplitO * kH <= kOvX4 && kWideSplitDown * kH <= kOvX4);
+    float* ovw(size_t off) const { return d_overlay + off * kWideM; }
+    int8_t* wide_x4(int i) const { return reinterpret_cast<int8_t*>(ovw(kOvX4)) + (size_t)i * kWideM * kH; }
+    float*  wide_xs(int i) const { return d_xs_wide + (size_t)i * kXs13 * kWideM; }
+
+    template <int N_ROT>
+    void wide_residual(const Exl3Linear* sub, int split, const uint16_t* post_w, const uint16_t* pre_w, const Exl3Linear* const (&next)[N_ROT]) {
+        GlResidualStep a;
+        a.h = d_h_m; a.rows = kWideM; a.pre_w = pre_w; a.valid_rows = d_valid;
+        for (int i = 0; i < N_ROT; ++i) {
+            a.suh[i] = next[i]->suh;
+            a.xq[i]  = (N_ROT == 4) ? wide_x4(i) : d_xq_wide + (size_t)i * kWideM * kH;
+            a.xs[i]  = wide_xs(i);
+        }
+        if (sub) {
+            a.part = d_overlay; a.svh = sub->svh; a.post_w = post_w; a.split = split;
+            gl_residual_step_kernel<N_ROT, true, true><<<kWideM, kResThreads, 0, stream>>>(a);
+        } else {
+            gl_residual_step_kernel<N_ROT, false, true><<<kWideM, kResThreads, 0, stream>>>(a);
+        }
+    }
+    void wide_qkvg(const LayerPtrs& ly) {
+        GlWideBatch<> b;
+        b.valid_rows = d_valid;
+        b.add(ly.q,         wide_x4(0), wide_xs(0), ovw(kOvQkv),                  kH, kQDim,  1);
+        b.add(ly.k,         wide_x4(1), wide_xs(1), ovw(kOvQkv + kQDim),          kH, kKvDim, 1);
+        b.add(ly.v,         wide_x4(2), wide_xs(2), ovw(kOvQkv + kQDim + kKvDim), kH, kKvDim, 1);
+        b.add(ly.attn_gate, wide_x4(3), wide_xs(3), ovw(kOvGate),                 kH, kQDim,  1);
+        launch_gl_wide_batch(stream, b);
+    }
+    void wide_prep(const LayerPtrs& ly) {
+        GlQkvPrep a{};
+        a.pq = ovw(kOvQkv); a.pk = ovw(kOvQkv + kQDim); a.pv = ovw(kOvQkv + kQDim + kKvDim);
+        a.svq = ly.q.svh; a.svk = ly.k.svh; a.svv = ly.v.svh;
+        a.split = 1; a.rows = kWideM; a.q_out = ovw(kOvQ); a.d_pos = d_pos; a.valid_rows = d_valid;
+        prep_launch(ly, a, kWideM);
+    }
+    void wide_attn(const LayerPtrs& ly) {
+        float* po = ovw(kOvQkv);
+        launch_attn_tc(ly, ovw(kOvQ), po, po + (size_t)kWideM * kHeads * kWideSplits * kHeadDim, kWideM, kWideSplits, d_valid);
+    }
+    void wide_gate_rot(const LayerPtrs& ly) {
+        const float* po = ovw(kOvQkv);
+        gl_attn_merge_gate_rot_q8_kernel<<<kWideM, 256, 0, stream>>>(
+            po, po + (size_t)kWideM * kHeads * kWideSplits * kHeadDim, ovw(kOvGate), ly.attn_gate.svh, ly.o.suh,
+            d_xq_wide, d_xs_wide, kWideSplits, 1, d_valid);
+    }
+    void wide_o(const LayerPtrs& ly) {
+        GlWideBatch<> b;
+        b.valid_rows = d_valid;
+        b.add(ly.o, d_xq_wide, d_xs_wide, d_overlay, kQDim, kH, kWideSplitO);
+        launch_gl_wide_batch(stream, b);
+    }
+    void wide_gate_up(const LayerPtrs& ly) {
+        half* part = reinterpret_cast<half*>(d_overlay);
+        GlWideBatch<> b;
+        b.valid_rows = d_valid;
+        b.add(ly.mlp_gate, d_xq_wide,                       wide_xs(0), part,                       kH, kI, 1, true);
+        b.add(ly.mlp_up,   d_xq_wide + (size_t)kWideM * kH, wide_xs(1), part + (size_t)kWideM * kI, kH, kI, 1, true);
+        launch_gl_wide_batch(stream, b);
+    }
+    void wide_swiglu(const LayerPtrs& ly) {
+        const half* part = reinterpret_cast<const half*>(d_overlay);
+        gl_swiglu_rot_q8_kernel<<<kWideM, kResThreads, 0, stream>>>(
+            part, part + (size_t)kWideM * kI, wide_xs(0) + (size_t)26 * kWideM, wide_xs(1) + (size_t)26 * kWideM,
+            ly.mlp_gate.svh, ly.mlp_up.svh, ly.mlp_down.suh, d_xq_wide, wide_xs(2), d_valid);
+    }
+    void wide_down(const LayerPtrs& ly) {
+        GlWideBatch<> b;
+        b.valid_rows = d_valid;
+        b.add(ly.mlp_down, d_xq_wide, wide_xs(2), d_overlay, kI, kH, kWideSplitDown);
+        launch_gl_wide_batch(stream, b);
+    }
+
+    template <bool DO_TAPS>
     void record_wide_prefill() {
-        const uint16_t* embd_dev = static_cast<const uint16_t*>(model.d_embd_mapped);
-        gl_embed_norm_kernel<<<W_MAX, 256, 0, stream>>>(embd_dev, d_toks, d_h_m, d_valid);
-
-        auto run_wide_lin = [&](const Exl3Linear& W, const float* in, float* out, int K, int N) {
-            gl_rot_in_q8_kernel<<<dim3(K / kQSeg, W_MAX), 128, 0, stream>>>(in, W.suh, d_xq_wide, d_xs_wide, K, d_valid);
-            launch_gl_exl3_wide_q8(stream, W, d_xq_wide, d_xs_wide, out, K, N, W_MAX, sm_count, d_valid);
-        };
-
+        gl_embed_norm_kernel<<<kWideM, 256, 0, stream>>>(static_cast<const uint16_t*>(model.d_embd_mapped), d_toks, d_h_m, d_valid);
+        const Exl3Linear* prev = nullptr;
+        const uint16_t* prev_norm = nullptr;
         for (int l = 0; l < kLayers; ++l) {
+            const LayerPtrs& ly = L[l];
+            wide_residual<4>(prev, kWideSplitDown, prev_norm, ly.in_norm, {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
             if constexpr (DO_TAPS) {
                 const int slot = tap_slot_of(l);
-                if (slot >= 0) gl_tap_kernel<<<dim3(kH / 256, W_MAX), 256, 0, stream>>>(d_h_m, d_taps_m, slot, d_valid);
+                if (slot >= 0) df.record_tap_wide(stream, d_h_m, slot, d_xq_wide, wide_xs(4), d_taps_m, d_valid);
             }
-            const LayerPtrs& ly = L[l];
-            gl_rms_norm_kernel<true><<<W_MAX, 256, 0, stream>>>(d_h_m, ly.in_norm, d_xn_m, kRmsEps, d_valid);
-
-            run_wide_lin(ly.q,         d_xn_m, d_q_m,  kH, kQDim);
-            run_wide_lin(ly.k,         d_xn_m, d_k_m,  kH, kKvDim);
-            run_wide_lin(ly.v,         d_xn_m, d_v_m,  kH, kKvDim);
-            run_wide_lin(ly.attn_gate, d_xn_m, d_ag_m, kH, kQDim);
-
-            if (!ly.is_full) {
-                const size_t swa_off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
-                half* sk = kv.d_swa_k + swa_off;
-                half* sv = kv.d_swa_v + swa_off;
-                gl_prep_qkv_swa_kernel<<<dim3(kHeads + kKvHeads, W_MAX), 64, 0, stream>>>(
-                    d_q_m, d_k_m, d_v_m, sk, sv, d_pos, d_valid);
-                for (int r0 = 0; r0 < W_MAX; r0 += 8) {
-                    gl_attn_swa_fp16_kernel<8><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                        d_q_m, sk, sv, kv.d_part_o, kv.d_part_ml, d_pos, r0, d_valid);
-                    gl_attn_reduce_kernel<<<dim3(kHeads, 8), 128, 0, stream>>>(
-                        kv.d_part_o, kv.d_part_ml, d_ao_m, r0, d_valid);
-                }
-            } else {
-                const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
-                const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
-                uint32_t* fkq = kv.d_full_kq + q_off;
-                uint32_t* fvq = kv.d_full_vq + q_off;
-                half*     fks = kv.d_full_ks + s_off;
-                half*     fvs = kv.d_full_vs + s_off;
-                gl_prep_qkv_full_q4_kernel<<<dim3(kHeads + kKvHeads, W_MAX), 64, 0, stream>>>(
-                    d_q_m, d_k_m, d_v_m, fkq, fks, fvq, fvs, d_pos, d_valid);
-                for (int r0 = 0; r0 < W_MAX; r0 += 8) {
-                    gl_attn_full_q4_kernel<8><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                        d_q_m, fkq, fks, fvq, fvs, kv.d_part_o, kv.d_part_ml, d_pos, r0, d_valid);
-                    gl_attn_reduce_kernel<<<dim3(kHeads, 8), 128, 0, stream>>>(
-                        kv.d_part_o, kv.d_part_ml, d_ao_m, r0, d_valid);
-                }
-            }
-
-            gl_attn_gate_rot_in_q8_kernel<<<dim3(kQDim / kQSeg, W_MAX), 128, 0, stream>>>(
-                d_ao_m, d_ag_m, ly.o.suh, d_xq_wide, d_xs_wide, d_valid);
-            launch_gl_exl3_wide_q8(stream, ly.o, d_xq_wide, d_xs_wide, d_sub_m, kQDim, kH, W_MAX, sm_count, d_valid);
-            gl_post_norm_res_add_kernel<<<W_MAX, 256, 0, stream>>>(d_sub_m, ly.post_attn, d_h_m, d_valid);
-
-            gl_rms_norm_kernel<true><<<W_MAX, 256, 0, stream>>>(d_h_m, ly.pre_ffn, d_xn_m, kRmsEps, d_valid);
-            run_wide_lin(ly.mlp_gate, d_xn_m, d_mg_m, kH, kI);
-            run_wide_lin(ly.mlp_up,   d_xn_m, d_mu_m, kH, kI);
-            gl_swiglu_rot_in_q8_kernel<<<dim3(kI / kQSeg, W_MAX), 128, 0, stream>>>(
-                d_mg_m, d_mu_m, ly.mlp_down.suh, d_xq_wide, d_xs_wide, d_valid);
-            launch_gl_exl3_wide_q8(stream, ly.mlp_down, d_xq_wide, d_xs_wide, d_sub_m, kI, kH, W_MAX, sm_count, d_valid);
-            gl_post_norm_res_add_kernel<<<W_MAX, 256, 0, stream>>>(d_sub_m, ly.post_ffn, d_h_m, d_valid);
+            wide_qkvg(ly);
+            wide_prep(ly);
+            if (l == kLayers - 1) break; // only the last layer's K/V are needed
+            wide_attn(ly);
+            wide_gate_rot(ly);
+            wide_o(ly);
+            wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
+            wide_gate_up(ly);
+            wide_swiglu(ly);
+            wide_down(ly);
+            prev = &ly.mlp_down;
+            prev_norm = ly.post_ffn;
         }
+        if constexpr (DO_TAPS) df.record_context_wide(stream, d_taps_m, d_overlay, d_xs_wide, d_pos, d_valid);
         gl_add_pos_kernel<<<1, 1, 0, stream>>>(d_pos, d_valid);
     }
 
@@ -651,9 +698,9 @@ struct GlimmerRunner {
             ex_df_ctx[0] = capture([&]() { df.record_context<4>(stream, d_taps_m, d_df_pos, d_df_valid); });
             ex_df_ctx[1] = capture([&]() { df.record_context<8>(stream, d_taps_m, d_df_pos, d_df_valid); });
             ex_df_ctx[2] = capture([&]() { df.record_context<16>(stream, d_taps_m, d_df_pos, d_df_valid); });
-            ex_wide_tap = capture([&]() { record_wide_prefill<kTapWide, true>(); });
+            ex_wide_tap = capture([&]() { record_wide_prefill<true>(); });
         }
-        ex_wide = capture([&]() { record_wide_prefill<kWideM, false>(); });
+        ex_wide = capture([&]() { record_wide_prefill<false>(); });
     }
 
     // -------------------------------------------------------------------------
@@ -759,104 +806,33 @@ struct GlimmerRunner {
         return h_pred_id[0];
     }
 
-    // Prefill prompt[pi .. prompt.size()) and return greedy next_tok + leave last row logits in d_logits_m[0]
-    int32_t prefill_prompt(const std::vector<int32_t>& prompt, size_t pi) {
-        const size_t total = prompt.size();
-        const size_t bulk_end = (total > 2) ? (total - 2) : 0; // last 2 tokens run in FP16, as in the DFlash2 path
-
-        // If DFlash2 is enabled, warm its 2048-window KV cache on the last <= 2048 prompt tokens
+    // Prefill prompt[pi .. end), leave the last row's logits in d_logits_m[0] and return its greedy token.
+    // Everything but the last 2 tokens runs in kWideM-row INT8 chunks; those 2 run in FP16. With DFlash2, the chunks that
+    // reach into its 2048-token window also fill the drafter's K/V rings.
+    int32_t prefill_prompt_exact(const std::vector<int32_t>& prompt, size_t pi) {
+        const size_t total = prompt.size(), bulk_end = (total > 2) ? (total - 2) : 0;
         const size_t df_warm_start = (use_df && total > (size_t)kDfWindow) ? (total - kDfWindow) : pi;
         if (use_df && pi == 0) df.set_min_pos((int)df_warm_start, stream);
 
-        // 1. Fast W=kWideM wide INT8 prefill for everything before df_warm_start (or all bulk if no DFlash2)
-        const size_t fast_end = use_df ? std::min(bulk_end, df_warm_start) : bulk_end;
-        while (pi < fast_end) {
-            const int n = (int)std::min<size_t>(kWideM, fast_end - pi);
-            cudaMemcpyAsync(d_toks, &prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_valid, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
-            cudaGraphLaunch(ex_wide, stream);
-            pi += n;
-            pos += n;
-        }
-
-        // 2. If DFlash2 is enabled, run the last <= 2048 bulk tokens in 64-row wide INT8 chunks with taps
-        //    and immediately inject into DFlash2's 5-layer KV ring in 16-row slices!
-        while (use_df && pi < bulk_end) {
-            const int n = (int)std::min<size_t>(kTapWide, bulk_end - pi);
-            const int p0 = pos;
-            cudaMemcpyAsync(d_toks, &prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_valid, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
-            cudaGraphLaunch(ex_wide_tap, stream);
-
-            // Inject tapped rows [0..n) into DFlash2 KV ring in 16-row slices
-            for (int off = 0; off < n; off += kDfB) {
-                const int cnt = std::min(kDfB, n - off);
-                const int dp = p0 + off;
-                cudaMemcpyAsync(d_df_pos, &dp, sizeof(int), cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(d_df_valid, &cnt, sizeof(int), cudaMemcpyHostToDevice, stream);
-                if (off > 0) {
-                    cudaMemcpyAsync(d_taps_m, d_taps_m + (size_t)off * kDfTapDim,
-                                    (size_t)cnt * kDfTapDim * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-                }
-                launch_df_ctx(cnt);
-            }
-            pi += n;
-            pos += n;
-        }
-
-        // Save prefill prefix snapshot right before the final token if prompt is long enough
-        if (pi >= 64) {
-            std::vector<int32_t> pfx(prompt.begin(), prompt.begin() + pi);
-            save_snapshot(snap_prefill, pfx);
-        }
-
-        // 3. Remaining (at most 2) prompt tokens through ex_step1: exact logits for the last one in d_logits_m[0]
-        int32_t next_tok = 0;
-        for (; pi < total; ++pi) next_tok = step_token(prompt[pi]);
-        return next_tok;
-    }
-
-    int32_t prefill_prompt_exact(const std::vector<int32_t>& prompt, size_t pi) {
-        const size_t total = prompt.size();
-        if (!use_df || total - pi < 2) return prefill_prompt(prompt, pi);
-
-        const size_t bulk_end = total - 2;
-        const size_t df_warm_start = (total > (size_t)kDfWindow) ? (total - kDfWindow) : pi;
-        if (pi == 0) df.set_min_pos((int)df_warm_start, stream);
-
-        const size_t fast_end = std::min(bulk_end, df_warm_start);
-        while (pi < fast_end) {
-            const int n = (int)std::min<size_t>(kWideM, fast_end - pi);
-            cudaMemcpyAsync(d_toks, &prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_valid, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
-            cudaGraphLaunch(ex_wide, stream);
-            pi += n;
-            pos += n;
-        }
         while (pi < bulk_end) {
-            const int n = (int)std::min<size_t>(kTapWide, bulk_end - pi);
-            const int p0 = pos;
+            const int n = (int)std::min<size_t>(kWideM, bulk_end - pi);
             cudaMemcpyAsync(d_toks, &prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
             cudaMemcpyAsync(d_valid, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
-            cudaGraphLaunch(ex_wide_tap, stream);
-            for (int off = 0; off < n; off += kDfB) {
-                const int cnt = std::min(kDfB, n - off);
-                const int dp = p0 + off;
-                cudaMemcpyAsync(d_df_pos, &dp, sizeof(int), cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(d_df_valid, &cnt, sizeof(int), cudaMemcpyHostToDevice, stream);
-                if (off > 0) {
-                    cudaMemcpyAsync(d_taps_m, d_taps_m + (size_t)off * kDfTapDim,
-                                    (size_t)cnt * kDfTapDim * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-                }
-                launch_df_ctx(cnt);
-            }
+            cudaGraphLaunch(use_df && pi + n > df_warm_start ? ex_wide_tap : ex_wide, stream);
             pi += n;
             pos += n;
         }
 
+        // Save prefill prefix snapshot right before the final tokens if the prompt is long enough
         if (pi >= 64) {
             std::vector<int32_t> pfx(prompt.begin(), prompt.begin() + pi);
             save_snapshot(snap_prefill, pfx);
+        }
+
+        if (!use_df || total - pi != 2) {
+            int32_t next_tok = 0;
+            for (; pi < total; ++pi) next_tok = step_token(prompt[pi]);
+            return next_tok;
         }
 
         // Last 2 prompt tokens via ex_ver[0] (M=2): computes taps for BOTH tokens + exact logits for final token!
@@ -1071,6 +1047,46 @@ struct GlimmerRunner {
                     t_resa + t_resm + t_qkvg + t_prep + t_swa + t_full + t_grot + t_o + t_mgu + t_swi + t_mdn + t_lm);
     }
 
+    // Wide prefill per component, and how prefill / decode scale with context length (KV contents do not matter here)
+    template <typename Bench>
+    void profile_wide(Bench&& bench_ms) {
+        const int full = kWideM;
+        cudaMemcpyAsync(d_valid, &full, sizeof(int), cudaMemcpyHostToDevice, stream);
+        const LayerPtrs& ls = L[0];
+        const LayerPtrs& lf = L[3];
+        auto at = [&](int p) { cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream); };
+        at(std::min(2048, max_seq - kWideM));
+        // Order matters: every step finds the outputs of the one before it.
+        const double t_ra = bench_ms([&]() { wide_residual<4>(&ls.mlp_down, kWideSplitDown, ls.post_ffn, ls.in_norm, {&ls.q, &ls.k, &ls.v, &ls.attn_gate}); }, 8) * 52;
+        const double t_qk = bench_ms([&]() { wide_qkvg(ls); }, 8) * 52;
+        const double t_pr = bench_ms([&]() { wide_prep(ls); }, 8) * 52;
+        const double t_sw = bench_ms([&]() { wide_attn(ls); }, 8) * 39;
+        const double t_fu = bench_ms([&]() { wide_attn(lf); }, 8) * 13;
+        const double t_gr = bench_ms([&]() { wide_gate_rot(ls); }, 8) * 52;
+        const double t_o  = bench_ms([&]() { wide_o(ls); }, 8) * 52;
+        const double t_rm = bench_ms([&]() { wide_residual<2>(&ls.o, kWideSplitO, ls.post_attn, ls.pre_ffn, {&ls.mlp_gate, &ls.mlp_up}); }, 8) * 52;
+        const double t_gu = bench_ms([&]() { wide_gate_up(ls); }, 8) * 52;
+        const double t_si = bench_ms([&]() { wide_swiglu(ls); }, 8) * 52;
+        const double t_dn = bench_ms([&]() { wide_down(ls); }, 8) * 52;
+        std::printf("KPROF wide W=%d ctx=2K (ms x52L): res_attn=%.2f qkvg=%.2f prep=%.2f swa=%.2f full=%.2f gate_rot=%.2f o=%.2f res_mlp=%.2f mlp_gu=%.2f swiglu=%.2f mlp_dn=%.2f | sum=%.2f\n",
+                    kWideM, t_ra, t_qk, t_pr, t_sw, t_fu, t_gr, t_o, t_rm, t_gu, t_si, t_dn,
+                    t_ra + t_qk + t_pr + t_sw + t_fu + t_gr + t_o + t_rm + t_gu + t_si + t_dn);
+        for (int ctx : {2048, 32768, 65536, 120000}) {
+            if (ctx + kWideM > max_seq) break;
+            const double w = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_wide, stream); }, 3);
+            const double g = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_step1, stream); }, 3);
+            std::printf("KPROF ctx=%d: wide%d=%.2f ms (%.0f tok/s)", ctx, kWideM, w, 1000.0 * kWideM / w);
+            if (use_df) {
+                const double wt = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_wide_tap, stream); }, 3);
+                const double v8 = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_ver[2], stream); }, 3);
+                const double v16 = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_ver[4], stream); }, 3);
+                std::printf(" | wide+taps=%.2f ms | M8=%.2f ms M16=%.2f ms", wt, v8, v16);
+            }
+            std::printf(" | M1=%.2f ms\n", g);
+        }
+        std::fflush(stdout);
+    }
+
     // Detailed CUDA-event per-component microsecond profiler (M=1, M=4, M=8, M=16 + DFlash-2)
     void profile_kernels() {
         reset();
@@ -1119,6 +1135,8 @@ struct GlimmerRunner {
             }, 15);
             std::printf("KPROF df_draft16=%.3f ms | df_ctx4=%.3f ms\n", gdf, gctx);
         }
+        profile_wide(bench_ms);
+        restore_p();
 
         // 2. Per-op breakdown at M=1 (summed across all 52 layers) and M=8
         profile_breakdown_m<1>(e0, e1, p_save);
@@ -1181,50 +1199,6 @@ int main(int argc, char** argv) {
         // DFSET <width|0=auto> [alpha]: retune verification width selection without reloading the model
         if (cmd == "DFSET") {
             iss >> runner.fixed_df_width >> runner.df_alpha;
-            continue;
-        }
-
-        if (cmd == "DEBUG") {
-            runner.reset();
-            auto stat = [&](const char* tag, const float* d_ptr, int n) {
-                cudaError_t ce = cudaStreamSynchronize(runner.stream);
-                cudaError_t le = cudaGetLastError();
-                std::vector<float> h(n);
-                cudaMemcpy(h.data(), d_ptr, (size_t)n * 4, cudaMemcpyDeviceToHost);
-                double sum = 0, sq = 0; float mx = 0; int nans = 0;
-                for (int i = 0; i < n; ++i) {
-                    if (!std::isfinite(h[i])) { ++nans; continue; }
-                    sum += h[i]; sq += (double)h[i] * h[i];
-                    if (std::fabs(h[i]) > mx) mx = std::fabs(h[i]);
-                }
-                std::printf("DBG %-16s sync=%d err=%d nans=%d mean=%.5f rms=%.5f max=%.5f h0=%.5f h1=%.5f\n",
-                            tag, (int)ce, (int)le, nans, sum / n, std::sqrt(sq / n), mx, h[0], h[1]);
-                std::fflush(stdout);
-            };
-            int32_t tok = ember::glimmer::kBosToken;
-            cudaMemcpy(runner.d_toks, &tok, 4, cudaMemcpyHostToDevice);
-            const uint16_t* embd_dev = static_cast<const uint16_t*>(runner.model.d_embd_mapped);
-            ember::glimmer::gl_embed_norm_kernel<<<1, 256, 0, runner.stream>>>(embd_dev, runner.d_toks, runner.d_h_m, nullptr);
-            stat("embed_norm", runner.d_h_m, ember::glimmer::kH);
-
-            // Step through layer 0 manually (ungraphed) to isolate exact op
-            const auto& ly = runner.L[0];
-            ember::glimmer::gl_rms_norm_kernel<true><<<1, 256, 0, runner.stream>>>(runner.d_h_m, ly.in_norm, runner.d_xn_m, ember::glimmer::kRmsEps, nullptr);
-            stat("L0.in_norm", runner.d_xn_m, ember::glimmer::kH);
-            runner.record_exl3_m<1>(ly.q, runner.d_xn_m, runner.d_q_m, ember::glimmer::kH, ember::glimmer::kQDim, 1);
-            stat("L0.q_sk1", runner.d_q_m, ember::glimmer::kQDim);
-            runner.record_exl3_m<1>(ly.k, runner.d_xn_m, runner.d_k_m, ember::glimmer::kH, ember::glimmer::kKvDim, 8);
-            stat("L0.k_sk8", runner.d_k_m, ember::glimmer::kKvDim);
-            runner.record_exl3_m<1>(ly.v, runner.d_xn_m, runner.d_v_m, ember::glimmer::kH, ember::glimmer::kKvDim, 8);
-            stat("L0.v_sk8", runner.d_v_m, ember::glimmer::kKvDim);
-
-            // Also run full step_token(BOS) and inspect logits
-            runner.reset();
-            int32_t nt = runner.step_token(tok);
-            stat("full.h", runner.d_h_m, ember::glimmer::kH);
-            stat("full.logits", runner.d_logits_m, ember::glimmer::kVocab);
-            std::printf("DBG next_tok=%d\n", nt);
-            std::fflush(stdout);
             continue;
         }
 
