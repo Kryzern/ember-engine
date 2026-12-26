@@ -645,11 +645,12 @@ struct GlimmerDFlash2 {
         gl_df_norm_kernel<<<M, 256, 0, st>>>(ctx, hidden_norm, ctx, valid_rows);
         half* xr0 = x_rot;
         half* xr1 = x_rot + (size_t)M * kDfH;
+        float* part = reinterpret_cast<float*>(x_rot + (size_t)2 * M * kDfH); // k/v split-K partials [4, M, 1024]
         for (int i = 0; i < kDfLayers; ++i) {
             gl_pair_rot_in_f16_kernel<<<dim3(kDfH / 128, M), 32, 0, st>>>(
                 ctx, L[i].k.suh, L[i].v.suh, xr0, xr1, kDfH, valid_rows);
-            launch_gl_exl3_mma<M>(st, L[i].k, xr0, k_buf, kDfH, kDfKvDim, 4, valid_rows);
-            launch_gl_exl3_mma<M>(st, L[i].v, xr1, v_buf, kDfH, kDfKvDim, 4, valid_rows);
+            launch_gl_exl3_mma<M>(st, L[i].k, xr0, k_buf, kDfH, kDfKvDim, 4, valid_rows, part);
+            launch_gl_exl3_mma<M>(st, L[i].v, xr1, v_buf, kDfH, kDfKvDim, 4, valid_rows, part);
             gl_df_store_kv_kernel<<<dim3(kDfKv, M), 64, 0, st>>>(k_buf, v_buf, L[i].kn, L[i].kc, L[i].vc, d_pos, valid_rows);
         }
     }
@@ -667,11 +668,12 @@ struct GlimmerDFlash2 {
             half* xr0 = x_rot;
             half* xr1 = x_rot + (size_t)B * kDfH;
             half* xr2 = x_rot + (size_t)2 * B * kDfH;
+            float* part = reinterpret_cast<float*>(x_rot + (size_t)3 * B * kDfH); // k/v split-K partials [4, B, 1024]
             gl_triple_rot_in_f16_kernel<<<dim3(kDfH / 128, B), 32, 0, st>>>(
                 x2, l.q.suh, l.k.suh, l.v.suh, xr0, xr1, xr2, kDfH, nullptr);
             launch_gl_exl3_mma<B>(st, l.q, xr0, q,     kDfH, kDfQDim,  1, nullptr);
-            launch_gl_exl3_mma<B>(st, l.k, xr1, k_buf, kDfH, kDfKvDim, 4, nullptr);
-            launch_gl_exl3_mma<B>(st, l.v, xr2, v_buf, kDfH, kDfKvDim, 4, nullptr);
+            launch_gl_exl3_mma<B>(st, l.k, xr1, k_buf, kDfH, kDfKvDim, 4, nullptr, part);
+            launch_gl_exl3_mma<B>(st, l.v, xr2, v_buf, kDfH, kDfKvDim, 4, nullptr, part);
 
             gl_df_rope_q_kernel<<<dim3(kDfHeads, B), 64, 0, st>>>(q, l.qn, d_pos);
             gl_df_store_kv_kernel<<<dim3(kDfKv, B), 64, 0, st>>>(k_buf, v_buf, l.kn, l.kc, l.vc, d_pos, nullptr);

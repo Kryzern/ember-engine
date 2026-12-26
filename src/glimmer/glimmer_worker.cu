@@ -6,7 +6,7 @@
 //   - Pure-VRAM hybrid KV cache: 39 lossless FP16 sliding-window (2048) rings + 13 global NoPE Q4_0
 //   - Native EXL3 DFlash-2 block-16 speculative decoding (~1.35 GiB VRAM + 197 MiB host codebooks)
 //     with adaptive verification widths (2, 4, 8, 16) and exact greedy + stochastic rejection sampling
-//   - Wide INT8 Tensor Core (m16n8k32) EXL3 batched prefill (W=512, TOK=64)
+//   - Wide INT8 Tensor Core (m16n8k32) EXL3 batched prefill (W=256, TOK=64)
 //   - Native GPU Top-64 sampler (matches Glimmer's default top_k=64) + exact host fallback
 //   - Commands: GEN, GENS, GENX, SCORE, PROFILE, QUIT
 
@@ -85,21 +85,30 @@ struct GlimmerRunner {
     std::vector<void*> allocs;
     size_t scratch_vram = 0;
 
-    float   *d_h_m      = nullptr; // [kWideM, kH]
-    float   *d_xn_m     = nullptr; // [kWideM, kH]
-    float   *d_q_m      = nullptr; // [kWideM, kQDim]
-    float   *d_k_m      = nullptr; // [kWideM, kKvDim]
-    float   *d_v_m      = nullptr; // [kWideM, kKvDim]
-    float   *d_ag_m     = nullptr; // [kWideM, kQDim]  attention output gate
-    float   *d_ao_m     = nullptr; // [kWideM, kQDim]  attention SDPA output
-    float   *d_sub_m    = nullptr; // [kWideM, kH]     o_proj / down_proj output
-    float   *d_mg_m     = nullptr; // [kWideM, kI]     MLP gate
-    float   *d_mu_m     = nullptr; // [kWideM, kI]     MLP up
+    // d_overlay is one arena of [2, kWideM, kI] floats; everything marked (ov) lives inside it (see bind_overlay).
+    float   *d_overlay  = nullptr;
+    float   *d_h_m      = nullptr; // [kWideM, kH]     residual stream
+    float   *d_q_m      = nullptr; // (ov) [kWideM, kQDim]
+    float   *d_k_m      = nullptr; // (ov) [kWideM, kKvDim]
+    float   *d_v_m      = nullptr; // (ov) [kWideM, kKvDim]
+    float   *d_ag_m     = nullptr; // (ov) [kWideM, kQDim]  attention output gate
+    float   *d_ao_m     = nullptr; // (ov) [kWideM, kQDim]  attention SDPA output
+    float   *d_sub_m    = nullptr; // (ov) [kWideM, kH]     o_proj / down_proj output
+    float   *d_part     = nullptr; // (ov) [kPartFloats]    decode split-K partials (same place as d_sub_m)
+    float   *d_mg_m     = nullptr; // (ov) [kWideM, kI]     MLP gate
+    float   *d_mu_m     = nullptr; // (ov) [kWideM, kI]     MLP up
+    float   *d_xn_m     = nullptr; // (ov) [kWideM, kH]     normed projection input
+    float   *d_logits_m = nullptr; // (ov) [kMaxVer, lm_head_n]
     half    *d_xrot_h   = nullptr; // [max(kMaxVer*kI, 4*kMaxVer*kH)] FP16 rotated input (holds 4x [16,6656]!)
     int8_t  *d_xq_wide  = nullptr; // [kWideM, kI]     INT8 rotated input for wide prefill
     float   *d_xs_wide  = nullptr; // [kWideM, kI/512] INT8 segment scales
-    float   *d_logits_m = nullptr; // [kMaxVer, lm_head_n]
-    float   *d_taps_m   = nullptr; // [kTapWide, 5 * kH] (only allocated if use_df -> 8.5 MiB)
+    float   *d_taps_m   = nullptr; // [kTapWide, 5 * kH] (only allocated if use_df -> 8.1 MiB)
+
+    int sm_count = 70;
+
+    // Partials of one stage at a time: {q,k,v,gate} | o | {gate,up} | down
+    static constexpr int    kMaxSplitGu = 2;
+    static constexpr size_t kPartFloats = (size_t)kMaxVer * std::max({kMaxSplit * (2 * kQDim + 2 * kKvDim), kMaxSplit * kH, kMaxSplitGu * 2 * kI});
 
     // Sampling & device control state
     int32_t *d_toks     = nullptr; // [kWideM]
@@ -127,7 +136,7 @@ struct GlimmerRunner {
     // CUDA Graphs
     cudaGraphExec_t ex_step1        = nullptr;
     cudaGraphExec_t ex_ver[4]       = {nullptr, nullptr, nullptr, nullptr}; // widths {2, 4, 8, 16}
-    cudaGraphExec_t ex_wide         = nullptr; // W = 512, no taps
+    cudaGraphExec_t ex_wide         = nullptr; // W = kWideM, no taps
     cudaGraphExec_t ex_wide_tap     = nullptr; // W = 64, with DFlash2 taps
     cudaGraphExec_t ex_df_draft     = nullptr;
     cudaGraphExec_t ex_df_ctx       = nullptr;
@@ -159,6 +168,30 @@ struct GlimmerRunner {
         return -1;
     }
 
+    // Overlay layout (floats), W = kWideM:
+    //   attention:  | q k v gate attn_out | sub or decode partials | .. | xn       | logits |
+    //   MLP:        | mlp_gate [W, kI]                                  | mlp_up [W, kI]     |
+    // Wide prefill: xn is only read by input rotations, and the last one (up_proj) runs before mlp_up is written; sub is
+    // written after its stage's inputs were rotated into d_xq_wide. Decode touches only q, partials and logits, which
+    // are disjoint. Logits never outlive the next wide prefill.
+    bool bind_overlay() {
+        size_t at = 0;
+        auto take = [&](float*& p, size_t n) { p = d_overlay + at; at += n; };
+        const size_t W = kWideM, half_sz = W * kI;
+        take(d_q_m, W * kQDim); take(d_k_m, W * kKvDim); take(d_v_m, W * kKvDim);
+        take(d_ag_m, W * kQDim); take(d_ao_m, W * kQDim);
+        d_part = d_overlay + at;
+        if (at + kPartFloats > half_sz) return false;
+        take(d_sub_m, W * kH);
+        if (at > half_sz) return false;
+        d_mg_m = d_overlay;
+        d_mu_m = d_overlay + half_sz;
+        at = half_sz;
+        take(d_xn_m, W * kH);
+        take(d_logits_m, (size_t)kMaxVer * lm_head_n);
+        return at <= 2 * half_sz;
+    }
+
     bool bind_exl3(Exl3Linear& dst, const std::string& pfx) {
         const auto* tr = model.get(pfx + ".trellis");
         const auto* su = model.get(pfx + ".suh");
@@ -178,6 +211,9 @@ struct GlimmerRunner {
         max_seq = max_ctx;
         if (!load_glimmer_exl3_model(model_dir, model)) return false;
         cudaStreamCreate(&stream);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
 
         // Bind model weights
         for (int l = 0; l < kLayers; ++l) {
@@ -238,19 +274,10 @@ struct GlimmerRunner {
         // Allocate scratch buffers
         bool ok =
             dev_alloc(d_h_m,      (size_t)kWideM * kH) &&
-            dev_alloc(d_xn_m,     (size_t)kWideM * kH) &&
-            dev_alloc(d_q_m,      (size_t)kWideM * kQDim) &&
-            dev_alloc(d_k_m,      (size_t)kWideM * kKvDim) &&
-            dev_alloc(d_v_m,      (size_t)kWideM * kKvDim) &&
-            dev_alloc(d_ag_m,     (size_t)kWideM * kQDim) &&
-            dev_alloc(d_ao_m,     (size_t)kWideM * kQDim) &&
-            dev_alloc(d_sub_m,    (size_t)kWideM * kH) &&
-            dev_alloc(d_mg_m,     (size_t)kWideM * kI) &&
-            dev_alloc(d_mu_m,     (size_t)kWideM * kI) &&
+            dev_alloc(d_overlay,  (size_t)2 * kWideM * kI) && bind_overlay() &&
             dev_alloc(d_xrot_h,   (size_t)kMaxVer * 4 * kH) && // 4*6656=26624 >= kI=19968 (852 KB total!)
             dev_alloc(d_xq_wide,  (size_t)kWideM * kI) &&
             dev_alloc(d_xs_wide,  (size_t)kWideM * (kI / kQSeg)) &&
-            dev_alloc(d_logits_m, (size_t)kMaxVer * lm_head_n) &&
             dev_alloc(d_toks,     kWideM) &&
             dev_alloc(d_pos,      1) &&
             dev_alloc(d_df_pos,   1) &&
@@ -294,108 +321,160 @@ struct GlimmerRunner {
     template <int M>
     void record_exl3_m(const Exl3Linear& W, const float* in, float* out, int K, int N, int split_k = 1) {
         gl_exl3_rot_in_f16_kernel<<<dim3(K / 128, M), 32, 0, stream>>>(in, W.suh, d_xrot_h, K, nullptr);
-        launch_gl_exl3_mma<M>(stream, W, d_xrot_h, out, K, N, split_k, nullptr);
+        launch_gl_exl3_mma<M>(stream, W, d_xrot_h, out, K, N, split_k, nullptr, d_part);
+    }
+
+    template <int M> int split_attn() const { return gl_pick_split<M>(2 * kQDim + 2 * kKvDim, sm_count); }
+    template <int M> int split_sub()  const { return gl_pick_split<M>(kH, sm_count); }
+    template <int M> int split_gu()   const { return gl_pick_split<M>(2 * kI, sm_count, kMaxSplitGu); }
+
+    template <int M> half* xrot_slot(int i) const { return d_xrot_h + (size_t)i * M * kH; }
+
+    // Residual update from `sub`'s partials (nullptr right after embedding), optional DFlash2 tap, then pre-norm +
+    // input rotation for the listed projections.
+    template <int M, int N_ROT>
+    void step_residual(const Exl3Linear* sub, const uint16_t* post_w, int tap_slot,
+                       const uint16_t* pre_w, bool centered, const Exl3Linear* const (&next)[N_ROT]) {
+        GlResidualStep a;
+        a.h        = d_h_m;
+        a.rows     = M;
+        a.taps     = tap_slot >= 0 ? d_taps_m : nullptr;
+        a.tap_slot = tap_slot;
+        a.pre_w    = pre_w;
+        a.pre_bias = centered ? 1.0f : 0.0f;
+        for (int i = 0; i < N_ROT; ++i) { a.suh[i] = next[i]->suh; a.rot[i] = xrot_slot<M>(i); }
+        if (sub) {
+            a.part = d_part; a.svh = sub->svh; a.post_w = post_w; a.split = split_sub<M>();
+            gl_residual_step_kernel<N_ROT, true><<<M, kResThreads, 0, stream>>>(a);
+        } else {
+            gl_residual_step_kernel<N_ROT, false><<<M, kResThreads, 0, stream>>>(a);
+        }
+    }
+
+    // q, k, v and attention gate in one launch
+    template <int M>
+    void step_qkvg(const LayerPtrs& ly) {
+        const int sp = split_attn<M>();
+        const size_t n = (size_t)sp * M;
+        GlExl3Batch b;
+        b.add(ly.q,         xrot_slot<M>(0), d_part,                            kH, kQDim,  sp);
+        b.add(ly.k,         xrot_slot<M>(1), d_part + n * kQDim,                kH, kKvDim, sp);
+        b.add(ly.v,         xrot_slot<M>(2), d_part + n * (kQDim + kKvDim),     kH, kKvDim, sp);
+        b.add(ly.attn_gate, xrot_slot<M>(3), d_part + n * (kQDim + 2 * kKvDim), kH, kQDim,  sp);
+        launch_gl_exl3_batch<M>(stream, b);
+    }
+
+    // QK-norm + RoPE/NoPE + KV store
+    template <int M>
+    void step_prep(const LayerPtrs& ly) {
+        const size_t n = (size_t)split_attn<M>() * M;
+        GlQkvPrep a{};
+        a.pq = d_part; a.pk = d_part + n * kQDim; a.pv = d_part + n * (kQDim + kKvDim);
+        a.svq = ly.q.svh; a.svk = ly.k.svh; a.svv = ly.v.svh;
+        a.split = split_attn<M>(); a.rows = M;
+        a.q_out = d_q_m;
+        a.d_pos = d_pos;
+        if (!ly.is_full) {
+            const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
+            a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off; a.ring_mask = kSwaRingMask;
+            gl_qkv_prep_kernel<false><<<dim3(kHeads + kKvHeads, M), 32, 0, stream>>>(a);
+        } else {
+            const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
+            const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
+            a.full_kq = kv.d_full_kq + q_off; a.full_vq = kv.d_full_vq + q_off;
+            a.full_ks = kv.d_full_ks + s_off; a.full_vs = kv.d_full_vs + s_off;
+            gl_qkv_prep_kernel<true><<<dim3(kHeads + kKvHeads, M), 32, 0, stream>>>(a);
+        }
+    }
+
+    // Split-K FlashDecoding, at most 8 query rows per launch
+    template <int M>
+    void step_attn(const LayerPtrs& ly) {
+        constexpr int kTile = (M > 8) ? 8 : M;
+        for (int r0 = 0; r0 < M; r0 += kTile) {
+            float* po  = kv.d_part_o  + (size_t)r0 * kHeads * kAttnSplits * kHeadDim;
+            float* pml = kv.d_part_ml + (size_t)r0 * kHeads * kAttnSplits * 2;
+            if (!ly.is_full) {
+                const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
+                gl_attn_swa_fp16_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
+                    d_q_m, kv.d_swa_k + off, kv.d_swa_v + off, po, pml, d_pos, r0, nullptr);
+            } else {
+                const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
+                const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
+                gl_attn_full_q4_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
+                    d_q_m, kv.d_full_kq + q_off, kv.d_full_ks + s_off, kv.d_full_vq + q_off, kv.d_full_vs + s_off,
+                    po, pml, d_pos, r0, nullptr);
+            }
+        }
+    }
+
+    // Attention merge * sigmoid(gate) -> o_proj partials
+    template <int M>
+    void step_gate_rot(const LayerPtrs& ly) {
+        const int sp = split_attn<M>();
+        gl_attn_merge_gate_rot_kernel<<<dim3(kHeads, M), 32, 0, stream>>>(
+            kv.d_part_o, kv.d_part_ml, d_part + (size_t)sp * M * (kQDim + 2 * kKvDim),
+            ly.attn_gate.svh, ly.o.suh, d_xrot_h, kAttnSplits, sp, M);
+    }
+
+    template <int M>
+    void step_sub(const Exl3Linear& W, int K) {
+        GlExl3Batch b;
+        b.add(W, d_xrot_h, d_part, K, kH, split_sub<M>());
+        launch_gl_exl3_batch<M>(stream, b);
+    }
+
+    template <int M>
+    void step_gate_up(const LayerPtrs& ly) {
+        const int sp = split_gu<M>();
+        GlExl3Batch b;
+        b.add(ly.mlp_gate, xrot_slot<M>(0), d_part,                       kH, kI, sp);
+        b.add(ly.mlp_up,   xrot_slot<M>(1), d_part + (size_t)sp * M * kI, kH, kI, sp);
+        launch_gl_exl3_batch<M>(stream, b);
+    }
+
+    template <int M>
+    void step_swiglu(const LayerPtrs& ly) {
+        const int sp = split_gu<M>();
+        gl_swiglu_part_rot_kernel<<<dim3(kI / 128, M), 32, 0, stream>>>(
+            d_part, d_part + (size_t)sp * M * kI, ly.mlp_gate.svh, ly.mlp_up.svh, ly.mlp_down.suh, d_xrot_h, sp, M);
     }
 
     template <int M, bool DO_HEAD, bool DO_TAPS>
     void record_forward_m() {
+        static_assert(DO_HEAD, "decode/verify graphs always end in lm_head");
         const uint16_t* embd_dev = static_cast<const uint16_t*>(model.d_embd_mapped);
         gl_embed_norm_kernel<<<M, 256, 0, stream>>>(embd_dev, d_toks, d_h_m, nullptr);
 
-        // Optimal split_k across 70+ SMs (RTX 5070 Ti / 4090 / 5090):
-        //   k/v (N=256 -> 2 blocks): sk=16 -> 32 blocks (2x SM occupancy!)
-        //   q/ag (N=4096 -> 32 blocks): sk=2 for M<=2 -> 64 blocks
-        //   o/down (N=6656 -> 52 blocks): sk=2 for M<=2 -> 104 blocks
-        const int sk_kv   = (M <= 4) ? 16 : 8;
-        const int sk_q    = (M <= 2) ? 2  : 1;
-        const int sk_o    = (M == 1) ? 2  : 1;
-        const int sk_down = (M <= 2) ? 2  : 1;
-
-        half* xr0 = d_xrot_h;
-        half* xr1 = d_xrot_h + (size_t)M * kH;
-        half* xr2 = d_xrot_h + (size_t)2 * M * kH;
-        half* xr3 = d_xrot_h + (size_t)3 * M * kH;
-
+        const Exl3Linear* prev = nullptr; // projection whose partials the next residual step consumes
+        const uint16_t* prev_norm = nullptr;
         for (int l = 0; l < kLayers; ++l) {
-            if constexpr (DO_TAPS) {
-                const int slot = tap_slot_of(l);
-                if (slot >= 0) gl_tap_kernel<<<dim3(kH / 256, M), 256, 0, stream>>>(d_h_m, d_taps_m, slot, nullptr);
-            }
             const LayerPtrs& ly = L[l];
-
-            // 1. Pre-attention CenteredRMSNorm (eps=1e-5)
-            gl_rms_norm_kernel<true><<<M, 256, 0, stream>>>(d_h_m, ly.in_norm, d_xn_m, kRmsEps, nullptr);
-
-            // 2. Fused 4-way Q/K/V/AttnGate input rotation -> 4 EXL3 projections (saves 156 launches!)
-            gl_quad_rot_in_f16_kernel<<<dim3(kH / 128, M), 32, 0, stream>>>(
-                d_xn_m, ly.q.suh, ly.k.suh, ly.v.suh, ly.attn_gate.suh, xr0, xr1, xr2, xr3, kH, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.q,         xr0, d_q_m,  kH, kQDim,  sk_q,  nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.k,         xr1, d_k_m,  kH, kKvDim, sk_kv, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.v,         xr2, d_v_m,  kH, kKvDim, sk_kv, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.attn_gate, xr3, d_ag_m, kH, kQDim,  sk_q,  nullptr);
-
-            // 3. QK weightless norm + conditional RoPE/NoPE + KV store + Split-K FlashDecoding
-            constexpr int kTile = (M > 8) ? 8 : M;
-            if (!ly.is_full) {
-                const size_t swa_off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
-                half* sk = kv.d_swa_k + swa_off;
-                half* sv = kv.d_swa_v + swa_off;
-                gl_prep_qkv_swa_kernel<<<dim3(kHeads + kKvHeads, M), 64, 0, stream>>>(
-                    d_q_m, d_k_m, d_v_m, sk, sv, d_pos, nullptr);
-                for (int r0 = 0; r0 < M; r0 += kTile) {
-                    gl_attn_swa_fp16_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                        d_q_m, sk, sv, kv.d_part_o, kv.d_part_ml, d_pos, r0, nullptr);
-                    gl_attn_reduce_kernel<<<dim3(kHeads, kTile), 128, 0, stream>>>(
-                        kv.d_part_o, kv.d_part_ml, d_ao_m, r0, nullptr);
-                }
-            } else {
-                const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
-                const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
-                uint32_t* fkq = kv.d_full_kq + q_off;
-                uint32_t* fvq = kv.d_full_vq + q_off;
-                half*     fks = kv.d_full_ks + s_off;
-                half*     fvs = kv.d_full_vs + s_off;
-                gl_prep_qkv_full_q4_kernel<<<dim3(kHeads + kKvHeads, M), 64, 0, stream>>>(
-                    d_q_m, d_k_m, d_v_m, fkq, fks, fvq, fvs, d_pos, nullptr);
-                for (int r0 = 0; r0 < M; r0 += kTile) {
-                    gl_attn_full_q4_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                        d_q_m, fkq, fks, fvq, fvs, kv.d_part_o, kv.d_part_ml, d_pos, r0, nullptr);
-                    gl_attn_reduce_kernel<<<dim3(kHeads, kTile), 128, 0, stream>>>(
-                        kv.d_part_o, kv.d_part_ml, d_ao_m, r0, nullptr);
-                }
-            }
-
-            // 4. Fused Attention Output Gate + o_proj rotation -> o_proj -> Fused Post-Attn Norm + Residual Add
-            gl_attn_gate_rot_in_f16_kernel<<<dim3(kQDim / 128, M), 32, 0, stream>>>(
-                d_ao_m, d_ag_m, ly.o.suh, d_xrot_h, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.o, d_xrot_h, d_sub_m, kQDim, kH, sk_o, nullptr);
-            gl_post_norm_res_add_kernel<<<M, 256, 0, stream>>>(d_sub_m, ly.post_attn, d_h_m, nullptr);
-
-            // 5. Pre-FFN CenteredRMSNorm (eps=1e-5) -> Fused 2-way Gate/Up rotation -> SwiGLU -> Post-FFN Norm + Add
-            gl_rms_norm_kernel<true><<<M, 256, 0, stream>>>(d_h_m, ly.pre_ffn, d_xn_m, kRmsEps, nullptr);
-            gl_pair_rot_in_f16_kernel<<<dim3(kH / 128, M), 32, 0, stream>>>(
-                d_xn_m, ly.mlp_gate.suh, ly.mlp_up.suh, xr0, xr1, kH, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.mlp_gate, xr0, d_mg_m, kH, kI, 1, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.mlp_up,   xr1, d_mu_m, kH, kI, 1, nullptr);
-            gl_swiglu_rot_in_f16_kernel<<<dim3(kI / 128, M), 32, 0, stream>>>(
-                d_mg_m, d_mu_m, ly.mlp_down.suh, d_xrot_h, nullptr);
-            launch_gl_exl3_mma<M>(stream, ly.mlp_down, d_xrot_h, d_sub_m, kI, kH, sk_down, nullptr);
-            gl_post_norm_res_add_kernel<<<M, 256, 0, stream>>>(d_sub_m, ly.post_ffn, d_h_m, nullptr);
+            step_residual<M, 4>(prev, prev_norm, DO_TAPS ? tap_slot_of(l) : -1, ly.in_norm, true,
+                                {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
+            step_qkvg<M>(ly);
+            step_prep<M>(ly);
+            step_attn<M>(ly);
+            step_gate_rot<M>(ly);
+            step_sub<M>(ly.o, kQDim);
+            step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up});
+            step_gate_up<M>(ly);
+            step_swiglu<M>(ly);
+            step_sub<M>(ly.mlp_down, kI);
+            prev = &ly.mlp_down;
+            prev_norm = ly.post_ffn;
         }
-
-        if constexpr (DO_HEAD) {
-            // Final norm: standard RMSNorm (w, NO +1!), eps=1e-5 -> lm_head -> output_multiplier + tanh softcap -> argmax
-            gl_rms_norm_kernel<false><<<M, 256, 0, stream>>>(d_h_m, final_norm, d_xn_m, kRmsEps, nullptr);
-            record_exl3_m<M>(lm_head, d_xn_m, d_logits_m, kH, lm_head_n, 1);
-            gl_logit_softcap_kernel<<<dim3((kVocab + 255) / 256, M), 256, 0, stream>>>(d_logits_m, lm_head_n);
-            gl_argmax_stage1_kernel<<<dim3(kSampleTiles, M), 256, 0, stream>>>(d_logits_m, lm_head_n, d_am_v, d_am_i);
-            gl_argmax_stage2_kernel<<<M, 256, 0, stream>>>(d_am_v, d_am_i, d_pred_id);
-        }
+        // Final norm: standard RMSNorm (w, NO +1!), eps=1e-5 -> lm_head -> output_multiplier + tanh softcap -> argmax
+        step_residual<M, 1>(prev, prev_norm, -1, final_norm, false, {&lm_head});
+        launch_gl_exl3_mma<M>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
+        gl_logit_softcap_kernel<<<dim3((kVocab + 255) / 256, M), 256, 0, stream>>>(d_logits_m, lm_head_n);
+        gl_argmax_stage1_kernel<<<dim3(kSampleTiles, M), 256, 0, stream>>>(d_logits_m, lm_head_n, d_am_v, d_am_i);
+        gl_argmax_stage2_kernel<<<M, 256, 0, stream>>>(d_am_v, d_am_i, d_pred_id);
         gl_add_pos_const_kernel<<<1, 1, 0, stream>>>(d_pos, M);
     }
 
     // -------------------------------------------------------------------------
-    // Wide Batched INT8 Tensor-Core Prefill Recording (W = 512 or W = 64 with taps)
+    // Wide Batched INT8 Tensor-Core Prefill Recording (W = kWideM or W = 64 with taps)
     // -------------------------------------------------------------------------
     template <int W_MAX, bool DO_TAPS>
     void record_wide_prefill() {
@@ -404,7 +483,7 @@ struct GlimmerRunner {
 
         auto run_wide_lin = [&](const Exl3Linear& W, const float* in, float* out, int K, int N) {
             gl_rot_in_q8_kernel<<<dim3(K / kQSeg, W_MAX), 128, 0, stream>>>(in, W.suh, d_xq_wide, d_xs_wide, K, d_valid);
-            launch_gl_exl3_wide_q8(stream, W, d_xq_wide, d_xs_wide, out, K, N, W_MAX, d_valid);
+            launch_gl_exl3_wide_q8(stream, W, d_xq_wide, d_xs_wide, out, K, N, W_MAX, sm_count, d_valid);
         };
 
         for (int l = 0; l < kLayers; ++l) {
@@ -451,7 +530,7 @@ struct GlimmerRunner {
 
             gl_attn_gate_rot_in_q8_kernel<<<dim3(kQDim / kQSeg, W_MAX), 128, 0, stream>>>(
                 d_ao_m, d_ag_m, ly.o.suh, d_xq_wide, d_xs_wide, d_valid);
-            launch_gl_exl3_wide_q8(stream, ly.o, d_xq_wide, d_xs_wide, d_sub_m, kQDim, kH, W_MAX, d_valid);
+            launch_gl_exl3_wide_q8(stream, ly.o, d_xq_wide, d_xs_wide, d_sub_m, kQDim, kH, W_MAX, sm_count, d_valid);
             gl_post_norm_res_add_kernel<<<W_MAX, 256, 0, stream>>>(d_sub_m, ly.post_attn, d_h_m, d_valid);
 
             gl_rms_norm_kernel<true><<<W_MAX, 256, 0, stream>>>(d_h_m, ly.pre_ffn, d_xn_m, kRmsEps, d_valid);
@@ -459,7 +538,7 @@ struct GlimmerRunner {
             run_wide_lin(ly.mlp_up,   d_xn_m, d_mu_m, kH, kI);
             gl_swiglu_rot_in_q8_kernel<<<dim3(kI / kQSeg, W_MAX), 128, 0, stream>>>(
                 d_mg_m, d_mu_m, ly.mlp_down.suh, d_xq_wide, d_xs_wide, d_valid);
-            launch_gl_exl3_wide_q8(stream, ly.mlp_down, d_xq_wide, d_xs_wide, d_sub_m, kI, kH, W_MAX, d_valid);
+            launch_gl_exl3_wide_q8(stream, ly.mlp_down, d_xq_wide, d_xs_wide, d_sub_m, kI, kH, W_MAX, sm_count, d_valid);
             gl_post_norm_res_add_kernel<<<W_MAX, 256, 0, stream>>>(d_sub_m, ly.post_ffn, d_h_m, d_valid);
         }
         gl_add_pos_kernel<<<1, 1, 0, stream>>>(d_pos, d_valid);
@@ -620,7 +699,7 @@ struct GlimmerRunner {
         const size_t df_warm_start = (use_df && total > (size_t)kDfWindow) ? (total - kDfWindow) : pi;
         if (use_df && pi == 0) df.set_min_pos((int)df_warm_start, stream);
 
-        // 1. Fast W=512 wide INT8 prefill for everything before df_warm_start (or all bulk if no DFlash2)
+        // 1. Fast W=kWideM wide INT8 prefill for everything before df_warm_start (or all bulk if no DFlash2)
         const size_t fast_end = use_df ? std::min(bulk_end, df_warm_start) : bulk_end;
         while (pi < fast_end) {
             const int n = (int)std::min<size_t>(kWideM, fast_end - pi);
@@ -893,62 +972,30 @@ struct GlimmerRunner {
         };
         pos = p_save;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
-        const auto& l_swa = L[0];
-        half* xr0 = d_xrot_h;
-        half* xr1 = d_xrot_h + (size_t)M * kH;
-        half* xr2 = d_xrot_h + (size_t)2 * M * kH;
-        half* xr3 = d_xrot_h + (size_t)3 * M * kH;
-        const int sk_kv   = (M <= 4) ? 16 : 8;
-        const int sk_q    = (M <= 2) ? 2  : 1;
-        const int sk_o    = (M == 1) ? 2  : 1;
-        const int sk_down = (M <= 2) ? 2  : 1;
-
-        double t_norm = bench_ms([&]() {
-            gl_rms_norm_kernel<true><<<M, 256, 0, stream>>>(d_h_m, l_swa.in_norm, d_xn_m, kRmsEps, nullptr);
-        }, 40) * 104.0;
-        double t_post = bench_ms([&]() {
-            gl_post_norm_res_add_kernel<<<M, 256, 0, stream>>>(d_sub_m, l_swa.post_attn, d_h_m, nullptr);
-        }, 40) * 104.0;
-        double t_qrot = bench_ms([&]() {
-            gl_quad_rot_in_f16_kernel<<<dim3(kH / 128, M), 32, 0, stream>>>(
-                d_xn_m, l_swa.q.suh, l_swa.k.suh, l_swa.v.suh, l_swa.attn_gate.suh, xr0, xr1, xr2, xr3, kH, nullptr);
+        const LayerPtrs& ls = L[0];
+        const LayerPtrs& lf = L[3];
+        const double t_resa = bench_ms([&]() {
+            step_residual<M, 4>(&ls.mlp_down, ls.post_ffn, -1, ls.in_norm, true, {&ls.q, &ls.k, &ls.v, &ls.attn_gate});
         }, 40) * 52.0;
-        double t_q = bench_ms([&]() { launch_gl_exl3_mma<M>(stream, l_swa.q, xr0, d_q_m, kH, kQDim, sk_q, nullptr); }, 25) * 52.0;
-        double t_kv = bench_ms([&]() {
-            launch_gl_exl3_mma<M>(stream, l_swa.k, xr1, d_k_m, kH, kKvDim, sk_kv, nullptr);
-            launch_gl_exl3_mma<M>(stream, l_swa.v, xr2, d_v_m, kH, kKvDim, sk_kv, nullptr);
-        }, 25) * 52.0;
-        double t_ag = bench_ms([&]() { launch_gl_exl3_mma<M>(stream, l_swa.attn_gate, xr3, d_ag_m, kH, kQDim, sk_q, nullptr); }, 25) * 52.0;
-        double t_swa = bench_ms([&]() {
-            gl_attn_swa_fp16_kernel<M><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                d_q_m, kv.d_swa_k, kv.d_swa_v, kv.d_part_o, kv.d_part_ml, d_pos, 0, nullptr);
-            gl_attn_reduce_kernel<<<dim3(kHeads, M), 128, 0, stream>>>(kv.d_part_o, kv.d_part_ml, d_ao_m, 0, nullptr);
-        }, 40) * 39.0;
-        double t_full = bench_ms([&]() {
-            gl_attn_full_q4_kernel<M><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                d_q_m, kv.d_full_kq, kv.d_full_ks, kv.d_full_vq, kv.d_full_vs, kv.d_part_o, kv.d_part_ml, d_pos, 0, nullptr);
-            gl_attn_reduce_kernel<<<dim3(kHeads, M), 128, 0, stream>>>(kv.d_part_o, kv.d_part_ml, d_ao_m, 0, nullptr);
-        }, 40) * 13.0;
-        double t_o = bench_ms([&]() {
-            gl_attn_gate_rot_in_f16_kernel<<<dim3(kQDim / 128, M), 32, 0, stream>>>(d_ao_m, d_ag_m, l_swa.o.suh, d_xrot_h, nullptr);
-            launch_gl_exl3_mma<M>(stream, l_swa.o, d_xrot_h, d_sub_m, kQDim, kH, sk_o, nullptr);
-        }, 25) * 52.0;
-        double t_mgu = bench_ms([&]() {
-            gl_pair_rot_in_f16_kernel<<<dim3(kH / 128, M), 32, 0, stream>>>(d_xn_m, l_swa.mlp_gate.suh, l_swa.mlp_up.suh, xr0, xr1, kH, nullptr);
-            launch_gl_exl3_mma<M>(stream, l_swa.mlp_gate, xr0, d_mg_m, kH, kI, 1, nullptr);
-            launch_gl_exl3_mma<M>(stream, l_swa.mlp_up,   xr1, d_mu_m, kH, kI, 1, nullptr);
-        }, 20) * 52.0;
-        double t_mdn = bench_ms([&]() {
-            gl_swiglu_rot_in_f16_kernel<<<dim3(kI / 128, M), 32, 0, stream>>>(d_mg_m, d_mu_m, l_swa.mlp_down.suh, d_xrot_h, nullptr);
-            launch_gl_exl3_mma<M>(stream, l_swa.mlp_down, d_xrot_h, d_sub_m, kI, kH, sk_down, nullptr);
-        }, 20) * 52.0;
-        double t_lm = bench_ms([&]() {
-            record_exl3_m<M>(lm_head, d_xn_m, d_logits_m, kH, lm_head_n, 1);
+        const double t_resm = bench_ms([&]() {
+            step_residual<M, 2>(&ls.o, ls.post_attn, -1, ls.pre_ffn, true, {&ls.mlp_gate, &ls.mlp_up});
+        }, 40) * 52.0;
+        const double t_qkvg = bench_ms([&]() { step_qkvg<M>(ls); }, 25) * 52.0;
+        const double t_prep = bench_ms([&]() { step_prep<M>(ls); }, 40) * 52.0;
+        const double t_swa  = bench_ms([&]() { step_attn<M>(ls); }, 40) * 39.0;
+        const double t_full = bench_ms([&]() { step_attn<M>(lf); }, 40) * 13.0;
+        const double t_grot = bench_ms([&]() { step_gate_rot<M>(ls); }, 40) * 52.0;
+        const double t_o    = bench_ms([&]() { step_sub<M>(ls.o, kQDim); }, 25) * 52.0;
+        const double t_mgu  = bench_ms([&]() { step_gate_up<M>(ls); }, 20) * 52.0;
+        const double t_swi  = bench_ms([&]() { step_swiglu<M>(ls); }, 40) * 52.0;
+        const double t_mdn  = bench_ms([&]() { step_sub<M>(ls.mlp_down, kI); }, 20) * 52.0;
+        const double t_lm   = bench_ms([&]() {
+            launch_gl_exl3_mma<M>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
             gl_logit_softcap_kernel<<<dim3((kVocab + 255) / 256, M), 256, 0, stream>>>(d_logits_m, lm_head_n);
         }, 15);
-        std::printf("KPROF M=%d (ms x52L): norm=%.2f post=%.2f qrot=%.2f q=%.2f kv=%.2f ag=%.2f swa=%.2f full=%.2f o=%.2f mlp_gu=%.2f mlp_dn=%.2f lm=%.2f | sum=%.2f\n",
-                    M, t_norm, t_post, t_qrot, t_q, t_kv, t_ag, t_swa, t_full, t_o, t_mgu, t_mdn, t_lm,
-                    t_norm + t_post + t_qrot + t_q + t_kv + t_ag + t_swa + t_full + t_o + t_mgu + t_mdn + t_lm);
+        std::printf("KPROF M=%d (ms x52L): res_attn=%.2f res_mlp=%.2f qkvg=%.2f prep=%.2f swa=%.2f full=%.2f gate_rot=%.2f o=%.2f mlp_gu=%.2f swiglu=%.2f mlp_dn=%.2f lm=%.2f | sum=%.2f\n",
+                    M, t_resa, t_resm, t_qkvg, t_prep, t_swa, t_full, t_grot, t_o, t_mgu, t_swi, t_mdn, t_lm,
+                    t_resa + t_resm + t_qkvg + t_prep + t_swa + t_full + t_grot + t_o + t_mgu + t_swi + t_mdn + t_lm);
     }
 
     // Detailed CUDA-event per-component microsecond profiler (M=1, M=4, M=8, M=16 + DFlash-2)
@@ -1094,10 +1141,10 @@ int main(int argc, char** argv) {
             stat("L0.in_norm", runner.d_xn_m, ember::glimmer::kH);
             runner.record_exl3_m<1>(ly.q, runner.d_xn_m, runner.d_q_m, ember::glimmer::kH, ember::glimmer::kQDim, 1);
             stat("L0.q_sk1", runner.d_q_m, ember::glimmer::kQDim);
-            runner.record_exl3_m<1>(ly.k, runner.d_xn_m, runner.d_k_m, ember::glimmer::kH, ember::glimmer::kKvDim, 16);
-            stat("L0.k_sk16", runner.d_k_m, ember::glimmer::kKvDim);
-            runner.record_exl3_m<1>(ly.v, runner.d_xn_m, runner.d_v_m, ember::glimmer::kH, ember::glimmer::kKvDim, 16);
-            stat("L0.v_sk16", runner.d_v_m, ember::glimmer::kKvDim);
+            runner.record_exl3_m<1>(ly.k, runner.d_xn_m, runner.d_k_m, ember::glimmer::kH, ember::glimmer::kKvDim, 8);
+            stat("L0.k_sk8", runner.d_k_m, ember::glimmer::kKvDim);
+            runner.record_exl3_m<1>(ly.v, runner.d_xn_m, runner.d_v_m, ember::glimmer::kH, ember::glimmer::kKvDim, 8);
+            stat("L0.v_sk8", runner.d_v_m, ember::glimmer::kKvDim);
 
             // Also run full step_token(BOS) and inspect logits
             runner.reset();
