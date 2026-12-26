@@ -2,7 +2,7 @@
 // ZERO GPU / ZERO CUDA runtime required — compiles with MSVC cl.exe and runs on CPU!
 // Verifies:
 //   1. Q4wWindow<K_BITS, HALF> bit-window extraction vs exl3_format.hpp::unpack_tile_16x16_ref
-//      across ALL 9 bit-widths {2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0} and ALL 32 lanes x 8 elems!
+//      across ALL 10 bit-widths {2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0} and ALL 32 lanes x 8 elems!
 //   2. Q4wWindow::decode_s8 INT8 codebook quantization error vs FP16 Mul1 codebook.
 //   3. Per-32-dim Q4_0 KV packing/unpacking (gl_pack_q4_128) round-trip accuracy.
 //   4. Weightless QK-norm + qk_scale_factor=3.87 + half-split RoPE (theta=500000) & NoPE.
@@ -269,8 +269,9 @@ static bool test_dflash2_conv() {
 
 int main() {
     std::mt19937 rng(20261226);
-    std::printf("=== 1. Q4wWindow EXL3 Bit-Exact Unpack Verification (ALL 9 bit-widths) ===\n");
+    std::printf("=== 1. Q4wWindow EXL3 Bit-Exact Unpack Verification (ALL 10 bit-widths) ===\n");
     bool ok = true;
+    ok &= test_q4w_bitwidth<2, false>(rng); // 2.0 bpw
     ok &= test_q4w_bitwidth<2, true >(rng); // 2.5 bpw
     ok &= test_q4w_bitwidth<3, false>(rng); // 3.0 bpw
     ok &= test_q4w_bitwidth<3, true >(rng); // 3.5 bpw

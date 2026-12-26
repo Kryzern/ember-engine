@@ -3,9 +3,10 @@
 // Features:
 //   - All 52 dense layers + lm_head in one contiguous VRAM arena; embed_tokens (2.51 GiB BF16)
 //     in CUDA-mapped pinned host RAM (0 VRAM); vision tower skipped (lazy vision)
-//   - Pure-VRAM hybrid KV cache: 39 lossless FP16 sliding-window rings (2048 + one prefill chunk) + 13 global NoPE Q4_0
-//   - Native EXL3 DFlash-2 block-16 speculative decoding (~1.35 GiB VRAM + 197 MiB host codebooks)
-//     with throughput-optimal verification widths (2, 4, 8, 12, 16) and exact greedy + stochastic rejection sampling
+//   - Hybrid KV cache: 39 lossless FP16 sliding-window rings (2048 + one prefill chunk) + 13 global NoPE Q4_0, in VRAM as far
+//     as it fits (the tail of very long contexts goes to mapped host RAM instead of spilling the whole engine)
+//   - Native EXL3 DFlash-2 block-16 speculative decoding (0.91 GiB VRAM + 197 MiB host codebooks): INT8 drafter, best-first
+//     speculative tree, throughput-optimal verification widths (2, 4, 8, 12, 16), exact greedy + stochastic sampling
 //   - Wide INT8 Tensor Core (m16n8k32) EXL3 batched prefill (256 rows per graph) with FP16 Tensor Core attention
 //   - Native GPU Top-64 sampler (matches Glimmer's default top_k=64) + exact host fallback
 //   - Commands: GEN, GENS, GENX, SCORE, PROFILE, KPROF, DFSET, QUIT
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -54,11 +56,23 @@ __global__ void gl_add_pos_const_kernel(int32_t* d_pos, int delta) {
 }
 
 // Speculative round bookkeeping without host-to-device copies: values travel as kernel arguments.
-__global__ void gl_commit_round_kernel(int32_t* d_pos, int pos, int32_t* d_df_pos, int df_pos, int* d_df_valid, int n_acc) {
-    *d_pos = pos; *d_df_pos = df_pos; *d_df_valid = n_acc;
+__global__ void gl_commit_round_kernel(int32_t* d_pos, int pos, int32_t* d_df_pos, int df_pos, int* d_df_valid, int* d_row_map, GlPath path) {
+    *d_pos = pos; *d_df_pos = df_pos; *d_df_valid = path.n;
+    for (int k = 0; k < kTreeDepth; ++k) d_row_map[k] = path.node[k];
 }
-__global__ void gl_begin_draft_kernel(int32_t* d_df_toks, int32_t tok0, int32_t* d_df_pos, int df_pos) {
-    d_df_toks[0] = tok0; *d_df_pos = df_pos;
+__global__ void gl_begin_draft_kernel(int32_t* d_df_toks, int32_t tok0, int32_t* d_df_pos, int df_pos, float* d_beta, float beta) {
+    d_df_toks[0] = tok0; *d_df_pos = df_pos; *d_beta = beta;
+}
+
+// What the host needs to know about a draft, read back in one copy
+struct GlDraft {
+    int32_t toks[kMaxVer];
+    float   prob[kMaxVer];
+    GlTree  tree;
+};
+__global__ void gl_pack_draft_kernel(const int32_t* toks, const float* prob, const GlTree* tree, GlDraft* out) {
+    for (int m = 0; m < kMaxVer; ++m) { out->toks[m] = toks[m]; out->prob[m] = prob[m]; }
+    out->tree = *tree;
 }
 
 struct GlimmerRunner {
@@ -78,10 +92,10 @@ struct GlimmerRunner {
     int  tap_shift      = 1;              // Default 1: tap input to {2,14,26,38,50} = output of {1,13,25,37,49}
     int  tap_layers[5]  = {2, 14, 26, 38, 50};
     int   fixed_df_width = 0;             // 0 = throughput-optimal; >0 = force width
-    // Selector confidence -> acceptance calibration: P(accept) = prob^(alpha * exp(-df_bias)). The raw selector is heavily
-    // underconfident (prob 0.15 is accepted 46% of the time, 0.35 80%), so the exponent is well below 1. Fitted on ~4200
-    // logged rounds (honk-3.0 + aktor-4.0, greedy + sampled). df_bias tracks how predictable the current text is.
-    float df_alpha       = 0.6f;
+    // Selector score -> P(the target picks this child) = softmax(beta * score). Fitted on 14K draft positions of 12 prompts:
+    // the predicted number of accepted tokens is within 3% of the real one for every tree size from 4 to 32 nodes.
+    // df_bias tracks how predictable the current text is.
+    float df_beta        = 3.75f;
     float df_bias        = 0.0f;          // reset per generation
     float df_expect      = 1.0f;          // expected accepted tokens at the width picked last
 
@@ -94,8 +108,6 @@ struct GlimmerRunner {
     bool    draft_queued = false;         // draft for (queued_tok, queued_pos) is already on the stream
     int32_t queued_tok   = 0;
     int     queued_pos   = 0;
-
-    static constexpr int kMaxVer  = 16;   // DFlash2 block_size = 16
 
     // Activation & workspace buffers (shared between decode/verify and wide prefill!)
     std::vector<void*> allocs;
@@ -117,6 +129,9 @@ struct GlimmerRunner {
     float   *d_taps_m   = nullptr; // [kMaxVer, 5 * kH] taps (verify) or [kWideM, kH] accumulated fc output (wide prefill)
 
     int sm_count = 70;
+
+    // Left free by the KV cache: graph instantiation, WDDM headroom and fluctuations of the desktop
+    static constexpr size_t kVramReserve = 280ull << 20;
 
     static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
     static constexpr int    kXsRows = 5 * kXs13;
@@ -140,18 +155,34 @@ struct GlimmerRunner {
     int     *d_last     = nullptr; // [kVocab] penalty history
     int32_t *d_df_toks  = nullptr; // [kMaxVer]
 
+    GlTree  *d_tree     = nullptr; // tree of the next verify pass; linear unless a draft wrote it
+    int     *d_row_map  = nullptr; // [kTreeDepth] accepted path of the last round (rows of d_taps_m)
+    GlDraft *d_draft    = nullptr;
+
     // Pinned host staging for fast syncs
     int32_t *h_pred_id  = nullptr;
-    int32_t *h_df_toks  = nullptr;
-    float   *h_df_prob  = nullptr;
+    GlDraft *h_draft    = nullptr;
+    GlTree  *h_linear   = nullptr;
     float   *h_tk_v     = nullptr;
     int32_t *h_tk_i     = nullptr;
 
     // CUDA Graphs
-    cudaGraphExec_t ex_step1        = nullptr;
-    cudaGraphExec_t ex_ver[kNumVer]   = {};     // kVerWidths
-    cudaGraphExec_t ex_wide         = nullptr; // kWideM rows
-    cudaGraphExec_t ex_wide_tap     = nullptr; // kWideM rows + DFlash2 context K/V
+    // A forward pass has one graph per context range, so that no layer launches an attention kernel without work:
+    //   kNear: all rows in front of kTcMinPos (FP32 attention), kFar: all behind it (Tensor Cores), kMixed: both kernels,
+    //   kCold: kFar + streaming of the global KV's host part. Prefill only knows kFar and kCold.
+    // One is captured at startup, the others when a context first gets there.
+    enum Range { kNear, kMixed, kFar, kCold, kNumRange };
+    struct Pass {
+        std::function<void()> record;
+        cudaGraphExec_t ex[kNumRange] = {};
+    };
+    Pass ex_step1;
+    Pass ex_ver[kNumVer];   // kVerWidths
+    Pass ex_wide;           // kWideM rows
+    Pass ex_wide_tap;       // kWideM rows + DFlash2 context K/V
+    cudaStream_t cold_stream = nullptr;  // only used to record the parallel branch of kCold graphs
+    cudaEvent_t  ev_stage_free = nullptr, ev_stage_full = nullptr;
+    Range        range = kMixed;         // of the graph being recorded; kMixed is always right outside of graphs
     cudaGraphExec_t ex_df_draft     = nullptr;
     cudaGraphExec_t ex_df_ctx[kNumCtx] = {};    // kCtxWidths
 
@@ -162,9 +193,8 @@ struct GlimmerRunner {
         std::vector<int32_t> tokens;
         int                  pos = 0;
         std::vector<half>    swa_k, swa_v;
-        std::vector<uint32_t> full_kq, full_vq;
-        std::vector<half>    full_ks, full_vs;
-        std::vector<half>    df_k, df_v;
+        std::vector<uint8_t> full;           // see GlimmerHybridKv::copy_full
+        std::vector<uint8_t> df_kv;
         int                  df_min_pos = 0;
     };
     PrefixSnapshot snap_prefill, snap_postgen;
@@ -264,7 +294,7 @@ struct GlimmerRunner {
         const int base_taps[5] = {1, 13, 25, 37, 49};
         for (int s = 0; s < 5; ++s) tap_layers[s] = std::min(kLayers - 1, std::max(0, base_taps[s] + tap_shift));
         if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) fixed_df_width = std::atoi(fw);
-        if (const char* al = std::getenv("EMBER_DFLASH2_ALPHA")) df_alpha = (float)std::atof(al);
+        if (const char* be = std::getenv("EMBER_DFLASH2_BETA")) df_beta = (float)std::atof(be);
 
         std::string df_path;
         const char* df_env = std::getenv("EMBER_DFLASH2");
@@ -279,9 +309,6 @@ struct GlimmerRunner {
         if (!df_path.empty()) {
             use_df = df.load(df_path);
         }
-
-        // Allocate hybrid pure-VRAM KV cache
-        if (!kv.init(max_seq)) return false;
 
         // Allocate scratch buffers
         bool ok =
@@ -303,7 +330,10 @@ struct GlimmerRunner {
             dev_alloc(d_tk_v,     (size_t)kMaxVer * kTopKMax) &&
             dev_alloc(d_tk_i,     (size_t)kMaxVer * kTopKMax) &&
             dev_alloc(d_last,     kVocab) &&
-            dev_alloc(d_df_toks,  kMaxVer);
+            dev_alloc(d_df_toks,  kMaxVer) &&
+            dev_alloc(d_tree,     1) &&
+            dev_alloc(d_row_map,  kTreeDepth) &&
+            dev_alloc(d_draft,    1);
         if (ok) bind_overlay();
         // DFlash2 scratch lives in the front of the overlay: never live across graphs, and disjoint from d_logits_m
         if (ok && use_df) ok = dev_alloc(d_taps_m, std::max((size_t)kMaxVer * kDfTapDim, (size_t)kWideM * kDfH)) &&
@@ -314,10 +344,17 @@ struct GlimmerRunner {
         }
 
         cudaHostAlloc(&h_pred_id, kMaxVer * sizeof(int32_t), cudaHostAllocDefault);
-        cudaHostAlloc(&h_df_toks, kMaxVer * sizeof(int32_t), cudaHostAllocDefault);
-        cudaHostAlloc(&h_df_prob, kMaxVer * sizeof(float),   cudaHostAllocDefault);
+        cudaHostAlloc(&h_draft,   sizeof(GlDraft),           cudaHostAllocDefault);
+        cudaHostAlloc(&h_linear,  sizeof(GlTree),            cudaHostAllocDefault);
+        h_linear->set_linear();
         cudaHostAlloc(&h_tk_v,    kMaxVer * kTopKMax * sizeof(float),   cudaHostAllocDefault);
         cudaHostAlloc(&h_tk_i,    kMaxVer * kTopKMax * sizeof(int32_t), cudaHostAllocDefault);
+
+        // The KV cache comes last and takes what is left
+        if (!kv.init(max_seq, kVramReserve)) {
+            std::fprintf(stderr, "[GLIMMER] KV allocation failed\n");
+            return false;
+        }
 
         capture_graphs();
         if (use_df) measure_round_costs();
@@ -384,6 +421,7 @@ struct GlimmerRunner {
         a.split = split_attn(); a.rows = M;
         a.q_out = d_q_m;
         a.d_pos = d_pos;
+        a.tree  = d_tree;
         prep_launch(ly, a, M);
     }
     void prep_launch(const LayerPtrs& ly, GlQkvPrep& a, int rows) {
@@ -393,10 +431,7 @@ struct GlimmerRunner {
             a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off; a.ring = kSwaRing;
             gl_qkv_prep_kernel<false><<<grid, 32, 0, stream>>>(a);
         } else {
-            const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
-            const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
-            a.full_kq = kv.d_full_kq + q_off; a.full_vq = kv.d_full_vq + q_off;
-            a.full_ks = kv.d_full_ks + s_off; a.full_vs = kv.d_full_vs + s_off;
+            a.full = kv.full(ly.full_i);
             gl_qkv_prep_kernel<true><<<grid, 32, 0, stream>>>(a);
         }
     }
@@ -406,6 +441,7 @@ struct GlimmerRunner {
         GlAttnTc a{};
         a.q = q; a.part_o = po; a.part_ml = pml; a.d_pos = d_pos; a.valid_rows = valid; a.rows = rows; a.splits = splits;
         a.min_pos = valid ? 0 : kTcMinPos;
+        a.tree    = valid ? nullptr : d_tree;
         const dim3 grid((rows + 7) / 8 * kKvHeads, splits);
         if (!ly.is_full) {
             const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
@@ -413,33 +449,29 @@ struct GlimmerRunner {
             if (valid) gl_attn_tc_kernel<false><<<grid, 256, 0, stream>>>(a);       // wide prefill
             else       gl_attn_tc_kernel<false, true><<<grid, 256, 0, stream>>>(a); // decode
         } else {
-            const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16;
-            const size_t s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
-            a.kq = kv.d_full_kq + q_off; a.vq = kv.d_full_vq + q_off;
-            a.ks = kv.d_full_ks + s_off; a.vs = kv.d_full_vs + s_off;
+            a.full = kv.full(ly.full_i);
             if (valid) gl_attn_tc_kernel<true><<<grid, 256, 0, stream>>>(a);       // wide prefill
             else       gl_attn_tc_kernel<true, true><<<grid, 256, 0, stream>>>(a); // decode
         }
     }
 
-    // Split-K FlashDecoding, at most 8 query rows per launch; rows from kTcMinPos on switch to Tensor Cores
+    // Split-K FlashDecoding, at most 4 query rows per block; rows from kTcMinPos on switch to Tensor Cores
     template <int M>
     void step_attn(const LayerPtrs& ly) {
-        constexpr int kTile = (M > 8) ? 8 : M;
-        const size_t off   = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
-        const size_t q_off = (size_t)ly.full_i * max_seq * kKvHeads * 16, s_off = (size_t)ly.full_i * max_seq * kKvHeads * 4;
-        for (int r0 = 0; r0 < M; r0 += kTile) { // M = 12: the second tile also computes 4 unused rows
-            float* po  = d_part_o  + (size_t)r0 * kHeads * kTcSplits * kHeadDim;
-            float* pml = d_part_ml + (size_t)r0 * kHeads * kTcSplits * 2;
-            if (!ly.is_full) {
-                gl_attn_swa_fp16_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                    d_q_m, kv.d_swa_k + off, kv.d_swa_v + off, po, pml, d_pos, r0);
-            } else {
-                gl_attn_full_q4_kernel<kTile><<<kHeads * kAttnSplits, 256, 0, stream>>>(
-                    d_q_m, kv.d_full_kq + q_off, kv.d_full_ks + s_off, kv.d_full_vq + q_off, kv.d_full_vs + s_off, po, pml, d_pos, r0);
-            }
+        constexpr int kTile = (M > 4) ? 4 : M;
+        GlAttnFp a{};
+        a.q = d_q_m; a.part_o = d_part_o; a.part_ml = d_part_ml; a.d_pos = d_pos; a.tree = d_tree; a.rows = M;
+        const dim3 grid(kHeads * kAttnSplits, (M + kTile - 1) / kTile);
+        if (ly.is_full) a.full = kv.full(ly.full_i);
+        else {
+            const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
+            a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off;
         }
-        launch_attn_tc(ly, d_q_m, d_part_o, d_part_ml, M, kTcSplits, nullptr);
+        if (range <= kMixed) {
+            if (ly.is_full) gl_attn_fp32_kernel<true,  kTile><<<grid, 256, 0, stream>>>(a);
+            else            gl_attn_fp32_kernel<false, kTile><<<grid, 256, 0, stream>>>(a);
+        }
+        if (range >= kMixed) launch_attn_tc(ly, d_q_m, d_part_o, d_part_ml, M, kTcSplits, nullptr);
     }
 
     // Attention merge * sigmoid(gate) -> o_proj partials
@@ -448,7 +480,7 @@ struct GlimmerRunner {
         const int sp = split_attn();
         gl_attn_merge_gate_rot_kernel<<<dim3(kHeads, M), 32, 0, stream>>>(
             d_part_o, d_part_ml, d_part + (size_t)sp * M * (kQDim + 2 * kKvDim),
-            ly.attn_gate.svh, ly.o.suh, d_xrot_h, kTcSplits, sp, M);
+            ly.attn_gate.svh, ly.o.suh, d_xrot_h, kTcSplits, range == kNear ? kAttnSplits : kTcSplits, sp, M);
     }
 
     template <int M>
@@ -479,6 +511,7 @@ struct GlimmerRunner {
         static_assert(DO_HEAD, "decode/verify graphs always end in lm_head");
         const uint16_t* embd_dev = static_cast<const uint16_t*>(model.d_embd_mapped);
         gl_embed_norm_kernel<<<M, 256, 0, stream>>>(embd_dev, d_toks, d_h_m, nullptr);
+        stage_layer(0);
 
         const Exl3Linear* prev = nullptr; // projection whose partials the next residual step consumes
         const uint16_t* prev_norm = nullptr;
@@ -487,8 +520,10 @@ struct GlimmerRunner {
             step_residual<M, 4>(prev, prev_norm, DO_TAPS ? tap_slot_of(l) : -1, ly.in_norm, true,
                                 {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
             step_qkvg<M>(ly);
+            wait_stage(ly);
             step_prep<M>(ly);
             step_attn<M>(ly);
+            if (ly.is_full) stage_layer(ly.full_i + 1);
             step_gate_rot<M>(ly);
             step_sub<M>(ly.o, kQDim);
             step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up});
@@ -593,6 +628,7 @@ struct GlimmerRunner {
     template <bool DO_TAPS>
     void record_wide_prefill() {
         gl_embed_norm_kernel<<<kWideM, 256, 0, stream>>>(static_cast<const uint16_t*>(model.d_embd_mapped), d_toks, d_h_m, d_valid);
+        stage_layer(0);
         const Exl3Linear* prev = nullptr;
         const uint16_t* prev_norm = nullptr;
         for (int l = 0; l < kLayers; ++l) {
@@ -603,9 +639,11 @@ struct GlimmerRunner {
                 if (slot >= 0) df.record_tap_wide(stream, d_h_m, slot, d_xq_wide, wide_xs(4), d_taps_m, d_valid);
             }
             wide_qkvg(ly);
+            wait_stage(ly);
             wide_prep(ly);
             if (l == kLayers - 1) break; // only the last layer's K/V are needed
             wide_attn(ly);
+            if (ly.is_full) stage_layer(ly.full_i + 1);
             wide_gate_rot(ly);
             wide_o(ly);
             wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
@@ -622,6 +660,45 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     // CUDA Graph Capture
     // -------------------------------------------------------------------------
+    // Cold passes: the copy of global layer `f` starts as soon as the one before has been read, and runs next to the layers in
+    // between. Layer f's K/V store waits for it, because it adds this pass's keys to the staging buffer.
+    void stage_layer(int f) {
+        if (range != kCold || f >= kFullLayers) return;
+        cudaEventRecord(ev_stage_free, stream);
+        cudaStreamWaitEvent(cold_stream, ev_stage_free, 0);
+        gl_kv_stage_kernel<<<kStageBlocks, 256, 0, cold_stream>>>(kv.full(f), d_pos);
+        cudaEventRecord(ev_stage_full, cold_stream);
+    }
+    void wait_stage(const LayerPtrs& ly) {
+        if (range == kCold && ly.is_full) cudaStreamWaitEvent(stream, ev_stage_full, 0);
+    }
+
+    cudaGraphExec_t graph(Pass& p, Range r) {
+        if (p.ex[r]) return p.ex[r];
+        if (r == kCold && !cold_stream) {
+            cudaStreamCreate(&cold_stream);
+            cudaEventCreateWithFlags(&ev_stage_free, cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&ev_stage_full, cudaEventDisableTiming);
+        }
+        range = r;
+        p.ex[r] = capture(p.record);
+        range = kMixed;
+        if (!p.ex[r]) { // no other graph gives the right result
+            std::fprintf(stderr, "[GLIMMER] Capturing a graph failed (out of VRAM?)\n");
+            std::exit(1);
+        }
+        return p.ex[r];
+    }
+
+    // Queue the pass for tokens [at, at + rows)
+    void launch_pass(Pass& p, int at, int rows) {
+        const bool wide = &p == &ex_wide || &p == &ex_wide_tap;
+        const Range r = at + rows > kv.dev_ctx          ? kCold
+                      : wide || at >= kTcMinPos         ? kFar
+                      : at + rows <= kTcMinPos          ? kNear : kMixed;
+        cudaGraphLaunch(graph(p, r), stream);
+    }
+
     template <typename Fn>
     cudaGraphExec_t capture(Fn&& fn) {
         cudaGraph_t g = nullptr;
@@ -634,17 +711,27 @@ struct GlimmerRunner {
         return ex;
     }
 
-    // DFlash2 draft = 5-layer block -> shared lm_head on slots 1..15 (row = slot - 1) -> top-16 -> selector walk
+    // DFlash2 draft = 5-layer block -> shared lm_head on slots 1..15 (row = slot - 1) -> top-16 -> selector tree
     void record_df_block() {
-        df.record_block(stream, static_cast<const uint16_t*>(model.d_embd_mapped), d_df_toks, d_df_pos, lm_head.suh, d_xrot_h);
+        df.record_block(stream, static_cast<const uint16_t*>(model.d_embd_mapped), d_df_toks, d_df_pos, lm_head.suh,
+                        reinterpret_cast<int8_t*>(d_xrot_h), d_xs_wide);
     }
     void record_df_head() {
-        launch_gl_exl3_mma<kDfSlots>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
+        launch_gl_exl3_mma<kDfSlots, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n, d_xs_wide);
     }
     void record_df_select() {
         gl_topk_tile_kernel<<<dim3(kSampleTiles, kDfSlots), 256, 0, stream>>>(d_logits_m, lm_head_n, kDfTop, d_tk_tile_v, d_tk_tile_i);
         gl_topk_merge_kernel<<<kDfSlots, 256, 0, stream>>>(d_tk_tile_v, d_tk_tile_i, kDfTop, d_tk_v, d_tk_i);
-        df.record_select(stream, d_tk_i, d_tk_v, d_df_toks);
+        df.record_tree(stream, d_tk_i, d_tk_v, d_df_toks, d_tree);
+        gl_pack_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, df.prob, d_tree, d_draft);
+    }
+
+    // Verify passes read consecutive tokens unless a draft wrote a tree after this
+    void set_linear_tree() { cudaMemcpyAsync(d_tree, h_linear, sizeof(GlTree), cudaMemcpyHostToDevice, stream); }
+
+    // Position after a verify pass at p0 and the accepted path, whose taps (rows of d_taps_m) go to the drafter next
+    void commit_round(int p0, const GlPath& path) {
+        gl_commit_round_kernel<<<1, 1, 0, stream>>>(d_pos, p0 + path.n, d_df_pos, p0, d_df_valid, d_row_map, path);
     }
 
     void launch_df_ctx(int rows) {
@@ -658,11 +745,15 @@ struct GlimmerRunner {
     void measure_round_costs() {
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0); cudaEventCreate(&e1);
+        set_linear_tree();
+        const int at = std::min(512, max_seq / 2);
+        GlPath four; four.n = 4;
+        for (int k = 0; k < 4; ++k) four.node[k] = (uint8_t)k;
         auto best_ms = [&](cudaGraphExec_t ex, int iters) {
             float best = 1e9f;
             for (int i = 0; i < iters; ++i) {
                 // Mid-sized context, so attention (which M > 8 runs twice) is part of the cost
-                gl_commit_round_kernel<<<1, 1, 0, stream>>>(d_pos, std::min(512, max_seq / 2), d_df_pos, std::min(512, max_seq / 2), d_df_valid, 4);
+                commit_round(at, four);
                 cudaEventRecord(e0, stream);
                 cudaGraphLaunch(ex, stream);
                 cudaEventRecord(e1, stream);
@@ -672,35 +763,39 @@ struct GlimmerRunner {
             }
             return best;
         };
-        best_ms(ex_ver[2], 1); // clocks up, first-touch
+        best_ms(ex_ver[2].ex[kNear], 1); // clocks up, first-touch
         const float d = best_ms(ex_df_draft, 4), c = best_ms(ex_df_ctx[0], 4);
-        const float v8 = best_ms(ex_ver[2], 2), v12 = best_ms(ex_ver[3], 2), v16 = best_ms(ex_ver[4], 2);
+        const float v8 = best_ms(ex_ver[2].ex[kNear], 2), v12 = best_ms(ex_ver[3].ex[kNear], 2), v16 = best_ms(ex_ver[4].ex[kNear], 2);
         if (std::max({d, c, v8, v12, v16}) < 1e8f) { // else keep the calibrated defaults
             t_fixed = d + c + 0.1f; // + host turnaround
             t_ver[0] = t_ver[1] = t_ver[2] = v8; t_ver[3] = v12; t_ver[4] = v16;
         }
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         reset();
-        std::fprintf(stderr, "[glimmer-df2] round cost (ms): draft+ctx=%.2f | verify M=8: %.2f, M=12: %.2f, M=16: %.2f | alpha=%.2f width=%s\n",
-                     t_fixed, t_ver[2], t_ver[3], t_ver[4], df_alpha, fixed_df_width > 0 ? std::to_string(fixed_df_width).c_str() : "auto");
+        std::fprintf(stderr, "[glimmer-df2] round cost (ms): draft+ctx=%.2f | verify M=8: %.2f, M=12: %.2f, M=16: %.2f | beta=%.2f width=%s tree=%d\n",
+                     t_fixed, t_ver[2], t_ver[3], t_ver[4], df_beta, fixed_df_width > 0 ? std::to_string(fixed_df_width).c_str() : "auto", (int)!df.linear);
     }
 
     void capture_graphs() {
-        ex_step1 = capture([&]() { record_forward_m<1, true, false>(); });
+        auto define = [&](Pass& p, std::function<void()> record) {
+            p.record = std::move(record);
+            graph(p, &p == &ex_wide || &p == &ex_wide_tap ? kFar : kNear);
+        };
+        define(ex_step1, [this]() { record_forward_m<1, true, false>(); });
         if (use_df) {
-            ex_ver[0] = capture([&]() { record_forward_m<2,  true, true>(); });
-            ex_ver[1] = capture([&]() { record_forward_m<4,  true, true>(); });
-            ex_ver[2] = capture([&]() { record_forward_m<8,  true, true>(); });
-            ex_ver[3] = capture([&]() { record_forward_m<12, true, true>(); });
-            ex_ver[4] = capture([&]() { record_forward_m<16, true, true>(); });
+            define(ex_ver[0], [this]() { record_forward_m<2,  true, true>(); });
+            define(ex_ver[1], [this]() { record_forward_m<4,  true, true>(); });
+            define(ex_ver[2], [this]() { record_forward_m<8,  true, true>(); });
+            define(ex_ver[3], [this]() { record_forward_m<12, true, true>(); });
+            define(ex_ver[4], [this]() { record_forward_m<16, true, true>(); });
 
-            ex_df_draft = capture([&]() { record_df_block(); record_df_head(); record_df_select(); });
-            ex_df_ctx[0] = capture([&]() { df.record_context<4>(stream, d_taps_m, d_df_pos, d_df_valid); });
-            ex_df_ctx[1] = capture([&]() { df.record_context<8>(stream, d_taps_m, d_df_pos, d_df_valid); });
-            ex_df_ctx[2] = capture([&]() { df.record_context<16>(stream, d_taps_m, d_df_pos, d_df_valid); });
-            ex_wide_tap = capture([&]() { record_wide_prefill<true>(); });
+            ex_df_draft = capture([this]() { record_df_block(); record_df_head(); record_df_select(); });
+            ex_df_ctx[0] = capture([&]() { df.record_context<4>(stream, d_taps_m, d_df_pos, d_df_valid, d_row_map); });
+            ex_df_ctx[1] = capture([&]() { df.record_context<8>(stream, d_taps_m, d_df_pos, d_df_valid, d_row_map); });
+            ex_df_ctx[2] = capture([&]() { df.record_context<16>(stream, d_taps_m, d_df_pos, d_df_valid, d_row_map); });
+            define(ex_wide_tap, [this]() { record_wide_prefill<true>(); });
         }
-        ex_wide = capture([&]() { record_wide_prefill<false>(); });
+        define(ex_wide, [this]() { record_wide_prefill<false>(); });
     }
 
     // -------------------------------------------------------------------------
@@ -710,6 +805,7 @@ struct GlimmerRunner {
         pos = 0;
         draft_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
+        set_linear_tree();
         kv.clear(stream);
         if (use_df) df.set_min_pos(0, stream);
         cudaStreamSynchronize(stream);
@@ -727,28 +823,13 @@ struct GlimmerRunner {
         cudaMemcpy(snap.swa_k.data(), kv.d_swa_k, swa_n * sizeof(half), cudaMemcpyDeviceToHost);
         cudaMemcpy(snap.swa_v.data(), kv.d_swa_v, swa_n * sizeof(half), cudaMemcpyDeviceToHost);
 
-        const size_t q_per_l = (size_t)pos * kKvHeads * 16;
-        const size_t s_per_l = (size_t)pos * kKvHeads * 4;
-        snap.full_kq.resize((size_t)kFullLayers * q_per_l);
-        snap.full_vq.resize((size_t)kFullLayers * q_per_l);
-        snap.full_ks.resize((size_t)kFullLayers * s_per_l);
-        snap.full_vs.resize((size_t)kFullLayers * s_per_l);
-        for (int fl = 0; fl < kFullLayers; ++fl) {
-            const size_t d_q_off = (size_t)fl * max_seq * kKvHeads * 16;
-            const size_t d_s_off = (size_t)fl * max_seq * kKvHeads * 4;
-            cudaMemcpy(snap.full_kq.data() + fl * q_per_l, kv.d_full_kq + d_q_off, q_per_l * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-            cudaMemcpy(snap.full_vq.data() + fl * q_per_l, kv.d_full_vq + d_q_off, q_per_l * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-            cudaMemcpy(snap.full_ks.data() + fl * s_per_l, kv.d_full_ks + d_s_off, s_per_l * sizeof(half),     cudaMemcpyDeviceToHost);
-            cudaMemcpy(snap.full_vs.data() + fl * s_per_l, kv.d_full_vs + d_s_off, s_per_l * sizeof(half),     cudaMemcpyDeviceToHost);
-        }
+        snap.full.resize((size_t)kFullLayers * GlimmerHybridKv::kFullBytes * pos);
+        kv.copy_full(snap.full.data(), pos, true, stream);
+        cudaStreamSynchronize(stream);
         if (use_df) {
-            const size_t df_per_l = (size_t)kDfRing * kDfKvDim;
-            snap.df_k.resize((size_t)kDfLayers * df_per_l);
-            snap.df_v.resize((size_t)kDfLayers * df_per_l);
-            for (int i = 0; i < kDfLayers; ++i) {
-                cudaMemcpy(snap.df_k.data() + i * df_per_l, df.L[i].kc, df_per_l * sizeof(half), cudaMemcpyDeviceToHost);
-                cudaMemcpy(snap.df_v.data() + i * df_per_l, df.L[i].vc, df_per_l * sizeof(half), cudaMemcpyDeviceToHost);
-            }
+            snap.df_kv.resize(kDfLayers * kDfKvBytes);
+            for (int i = 0; i < kDfLayers; ++i)
+                cudaMemcpy(snap.df_kv.data() + i * kDfKvBytes, df.L[i].kv, kDfKvBytes, cudaMemcpyDeviceToHost);
             snap.df_min_pos = df.min_pos;
         }
     }
@@ -765,6 +846,7 @@ struct GlimmerRunner {
         }
         if (!best || best_len < 32) return 0;
 
+        cudaStreamSynchronize(stream); // copy_full writes mapped host memory directly
         pos = best->pos;
         draft_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
@@ -773,22 +855,10 @@ struct GlimmerRunner {
         cudaMemcpyAsync(kv.d_swa_k, best->swa_k.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(kv.d_swa_v, best->swa_v.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
 
-        const size_t q_per_l = (size_t)pos * kKvHeads * 16;
-        const size_t s_per_l = (size_t)pos * kKvHeads * 4;
-        for (int fl = 0; fl < kFullLayers; ++fl) {
-            const size_t d_q_off = (size_t)fl * max_seq * kKvHeads * 16;
-            const size_t d_s_off = (size_t)fl * max_seq * kKvHeads * 4;
-            cudaMemcpyAsync(kv.d_full_kq + d_q_off, best->full_kq.data() + fl * q_per_l, q_per_l * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(kv.d_full_vq + d_q_off, best->full_vq.data() + fl * q_per_l, q_per_l * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(kv.d_full_ks + d_s_off, best->full_ks.data() + fl * s_per_l, s_per_l * sizeof(half),     cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(kv.d_full_vs + d_s_off, best->full_vs.data() + fl * s_per_l, s_per_l * sizeof(half),     cudaMemcpyHostToDevice, stream);
-        }
-        if (use_df && !best->df_k.empty()) {
-            const size_t df_per_l = (size_t)kDfRing * kDfKvDim;
-            for (int i = 0; i < kDfLayers; ++i) {
-                cudaMemcpyAsync(df.L[i].kc, best->df_k.data() + i * df_per_l, df_per_l * sizeof(half), cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(df.L[i].vc, best->df_v.data() + i * df_per_l, df_per_l * sizeof(half), cudaMemcpyHostToDevice, stream);
-            }
+        kv.copy_full(const_cast<uint8_t*>(best->full.data()), pos, false, stream);
+        if (use_df && !best->df_kv.empty()) {
+            for (int i = 0; i < kDfLayers; ++i)
+                cudaMemcpyAsync(df.L[i].kv, best->df_kv.data() + i * kDfKvBytes, kDfKvBytes, cudaMemcpyHostToDevice, stream);
             df.set_min_pos(best->df_min_pos, stream);
         }
         return best_len;
@@ -799,7 +869,7 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     int32_t step_token(int32_t tok) {
         cudaMemcpyAsync(d_toks, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-        cudaGraphLaunch(ex_step1, stream);
+        launch_pass(ex_step1, pos, 1);
         cudaMemcpyAsync(h_pred_id, d_pred_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
         ++pos;
@@ -818,7 +888,7 @@ struct GlimmerRunner {
             const int n = (int)std::min<size_t>(kWideM, bulk_end - pi);
             cudaMemcpyAsync(d_toks, &prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
             cudaMemcpyAsync(d_valid, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
-            cudaGraphLaunch(use_df && pi + n > df_warm_start ? ex_wide_tap : ex_wide, stream);
+            launch_pass(use_df && pi + n > df_warm_start ? ex_wide_tap : ex_wide, pos, n);
             pi += n;
             pos += n;
         }
@@ -839,11 +909,12 @@ struct GlimmerRunner {
         const int p0 = pos;
         int32_t tail2[2] = {prompt[total - 2], prompt[total - 1]};
         cudaMemcpyAsync(d_toks, tail2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-        cudaGraphLaunch(ex_ver[0], stream);
-        const int two = 2;
-        cudaMemcpyAsync(d_df_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_df_valid, &two, sizeof(int), cudaMemcpyHostToDevice, stream);
-        launch_df_ctx(two);
+        set_linear_tree();
+        launch_pass(ex_ver[0], p0, 2);
+        GlPath two;
+        two.n = 2; two.node[1] = 1;
+        commit_round(p0, two);
+        launch_df_ctx(two.n);
         cudaMemcpyAsync(h_pred_id, d_pred_id, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         // Copy row 1 logits into row 0 so caller always finds final prompt logits at d_logits_m[0]
         cudaMemcpyAsync(d_logits_m, d_logits_m + lm_head_n, (size_t)kVocab * sizeof(float), cudaMemcpyDeviceToDevice, stream);
@@ -898,16 +969,16 @@ struct GlimmerRunner {
 
     // Queue the draft for anchor `tok0` at `p0` plus its readback. Never blocks.
     void queue_draft(int32_t tok0, int p0) {
-        gl_begin_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, tok0, d_df_pos, p0);
+        gl_begin_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, tok0, d_df_pos, p0, df.d_beta, df_beta);
         cudaGraphLaunch(ex_df_draft, stream);
-        cudaMemcpyAsync(h_df_toks, d_df_toks, kDfB * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(h_df_prob, df.prob,   kDfB * sizeof(float),   cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_draft, d_draft, sizeof(GlDraft), cudaMemcpyDeviceToHost, stream);
         cudaStreamQuery(stream); // WDDM: submit the batch now instead of at the next synchronize
         draft_queued = true; queued_tok = tok0; queued_pos = p0;
     }
 
-    // Verification width (index into kVerWidths) that maximizes expected accepted tokens per millisecond:
-    //   (1 + sum_{s=1..W-1} prod_{j=1..s} prob[j]^alpha) / (t_draft + t_ctx + t_ver[W])
+    // Verification width (index into kVerWidths) that maximizes expected accepted tokens per millisecond. The first W nodes
+    // are the best W-node tree, and a node is accepted with probability prob[m] (cumulative along its path), so
+    //   rate(W) = sum_{m < W} prob[m]^exp(-df_bias) / (t_draft + t_ctx + t_ver[W])
     int pick_width(int max_rem) {
         auto fits = [&](int wi) { return kVerWidths[wi] <= max_rem && pos + kVerWidths[wi] < max_seq - 1; };
         int best = 0;
@@ -916,14 +987,11 @@ struct GlimmerRunner {
             while (best > 0 && !fits(best)) --best;
             return best;
         }
-        const float alpha = df_alpha * std::exp(-df_bias);
-        float best_rate = 0.0f, expect = 1.0f, reach = 1.0f;
-        int s = 1;
+        const float gamma = std::exp(-df_bias);
+        float best_rate = 0.0f, expect = 0.0f;
+        int m = 0;
         for (int wi = 0; wi < kNumVer && (wi == 0 || fits(wi)); ++wi) {
-            for (; s < kVerWidths[wi]; ++s) {
-                reach *= std::pow(std::min(1.0f, std::max(1e-3f, h_df_prob[s])), alpha);
-                expect += reach;
-            }
+            for (; m < kVerWidths[wi]; ++m) expect += std::pow(std::min(1.0f, std::max(1e-6f, h_draft->prob[m])), gamma);
             const float rate = expect / (t_fixed + t_ver[wi]);
             if (rate > best_rate) { best_rate = rate; best = wi; df_expect = expect; }
         }
@@ -931,10 +999,11 @@ struct GlimmerRunner {
     }
 
     // One DFlash-2 speculative round:
-    //   1. Draft 15 tokens from anchor `tok0` at `pos` (normally already queued by the previous round)
+    //   1. Draft a tree of 16 nodes behind anchor `tok0` at `pos` (normally already queued by the previous round)
     //   2. Pick the verification width with the best expected throughput
-    //   3. Verify W tokens in 1 CUDA-graphed 52-layer forward pass
-    //   4. Accept matching prefix (greedy or exact stochastic sampling), then queue context injection and the next draft
+    //   3. Verify the first W nodes in 1 CUDA-graphed 52-layer forward pass
+    //   4. Walk down the tree with the target's own tokens (greedy or sampled: the output distribution is exactly that of
+    //      M = 1 decoding), move the K/V of the path together, then queue context injection and the next draft
     int spec_round_df(
         int32_t tok0, float temp, float top_p, int top_k, float rep_pen, float pres_pen,
         int step0, int max_rem, int32_t* out_acc, int32_t& out_bonus) {
@@ -948,48 +1017,47 @@ struct GlimmerRunner {
 
         // Launch 52-layer verification graph for W tokens
         cudaMemcpyAsync(d_toks, d_df_toks, (size_t)W * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
-        cudaGraphLaunch(ex_ver[wi], stream);
+        launch_pass(ex_ver[wi], p0, W);
 
         const bool penalties  = (rep_pen != 1.0f || pres_pen != 0.0f);
         const bool stochastic = (temp > 1e-4f && top_k != 1);
         if (penalties) {
             gl_penalize_kernel<<<dim3((kVocab + 255) / 256, W), 256, 0, stream>>>(
-                d_logits_m, d_last, d_toks, step0, rep_pen, pres_pen, lm_head_n);
+                d_logits_m, d_last, d_toks, d_tree, rep_pen, pres_pen, lm_head_n);
         }
 
-        int32_t target_toks[kMaxVer];
         if (stochastic || penalties) {
             fetch_topk_candidates(d_logits_m, W, stochastic ? top_k : 1);
-            for (int r = 0; r < W; ++r) target_toks[r] = sample_from_candidates(r, temp, top_p, stochastic ? top_k : 1);
         } else {
             cudaMemcpyAsync(h_pred_id, d_pred_id, (size_t)W * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
             cudaStreamSynchronize(stream);
-            for (int r = 0; r < W; ++r) target_toks[r] = h_pred_id[r];
         }
 
-        // Count accepted tokens: out_acc[0] = tok0 (already verified), then check draft slots 1..W-1
-        int n_acc = 1;
-        out_acc[0] = tok0;
-        out_bonus  = target_toks[0];
-        for (int s = 1; s < W; ++s) {
-            if (target_toks[s - 1] == h_df_toks[s]) {
-                out_acc[n_acc++] = h_df_toks[s];
-                out_bonus = target_toks[s];
-            } else {
-                break;
-            }
+        // out_acc[0] = tok0 (already verified); follow the child that carries the target's token as long as there is one
+        const GlDraft& dr = *h_draft;
+        GlPath path;
+        bool   moved = false;
+        for (int cur = 0; cur >= 0;) {
+            const int k = path.n++;
+            path.node[k] = (uint8_t)cur;
+            out_acc[k]   = dr.toks[cur];
+            moved |= cur != k;
+            out_bonus = (stochastic || penalties) ? sample_from_candidates(cur, temp, top_p, stochastic ? top_k : 1) : h_pred_id[cur];
+            int next = -1;
+            for (int m = cur + 1; m < W && next < 0; ++m)
+                if (dr.tree.depth[m] == k + 1 && dr.tree.anc[m][k] == cur && dr.toks[m] == out_bonus) next = m;
+            cur = next;
         }
+        const int n_acc = path.n;
 
         if (fixed_df_width <= 0) df_bias = std::min(1.2f, std::max(-1.2f, df_bias + 0.05f * ((float)n_acc - df_expect)));
 
-        // Roll back pos from p0 + W -> p0 + n_acc (KV slots at p0 + n_acc .. p0 + W - 1 are simply overwritten next step!)
-        // and inject the accepted tokens' tapped hidden states into DFlash2's KV ring.
+        // Slots p0 + n_acc .. p0 + W - 1 are simply overwritten by the next pass
         pos = p0 + n_acc;
-        gl_commit_round_kernel<<<1, 1, 0, stream>>>(d_pos, pos, d_df_pos, p0, d_df_valid, n_acc);
+        if (moved) gl_kv_compact_kernel<<<kLayers, 128, 0, stream>>>(GlCompact{kv.d_swa_k, kv.d_swa_v, kv.full(0), kv.full(1)}, path, p0);
+        commit_round(p0, path);
         launch_df_ctx(n_acc);
-        if (penalties) {
-            gl_commit_history_kernel<<<1, 1, 0, stream>>>(d_last, d_toks, step0, n_acc);
-        }
+        if (penalties) gl_commit_history_kernel<<<1, 1, 0, stream>>>(d_last, d_toks, step0, path);
         // The next anchor is known: keep the GPU busy while the host streams this round's tokens.
         if (max_rem - n_acc > 1 && out_bonus != kEosToken0 && out_bonus != kEosToken1) queue_draft(out_bonus, pos);
         return n_acc;
@@ -1073,13 +1141,13 @@ struct GlimmerRunner {
                     t_ra + t_qk + t_pr + t_sw + t_fu + t_gr + t_o + t_rm + t_gu + t_si + t_dn);
         for (int ctx : {2048, 32768, 65536, 120000}) {
             if (ctx + kWideM > max_seq) break;
-            const double w = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_wide, stream); }, 3);
-            const double g = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_step1, stream); }, 3);
+            const double w = bench_ms([&]() { at(ctx); launch_pass(ex_wide, ctx, kWideM); }, 3);
+            const double g = bench_ms([&]() { at(ctx); launch_pass(ex_step1, ctx, 1); }, 3);
             std::printf("KPROF ctx=%d: wide%d=%.2f ms (%.0f tok/s)", ctx, kWideM, w, 1000.0 * kWideM / w);
             if (use_df) {
-                const double wt = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_wide_tap, stream); }, 3);
-                const double v8 = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_ver[2], stream); }, 3);
-                const double v16 = bench_ms([&]() { at(ctx); cudaGraphLaunch(ex_ver[4], stream); }, 3);
+                const double wt = bench_ms([&]() { at(ctx); launch_pass(ex_wide_tap, ctx, kWideM); }, 3);
+                const double v8 = bench_ms([&]() { at(ctx); launch_pass(ex_ver[2], ctx, 8); }, 3);
+                const double v16 = bench_ms([&]() { at(ctx); launch_pass(ex_ver[4], ctx, 16); }, 3);
                 std::printf(" | wide+taps=%.2f ms | M8=%.2f ms M16=%.2f ms", wt, v8, v16);
             }
             std::printf(" | M1=%.2f ms\n", g);
@@ -1116,11 +1184,11 @@ struct GlimmerRunner {
         };
 
         // 1. Full graph timings for M=1 and M=2,4,8,16
-        double g1 = bench_ms([&]() { restore_p(); cudaGraphLaunch(ex_step1, stream); }, 20);
+        double g1 = bench_ms([&]() { restore_p(); launch_pass(ex_step1, pos, 1); }, 20);
         std::printf("KPROF graph_M1=%.3f ms (%.2f tok/s)\n", g1, 1000.0 / g1);
         if (use_df) {
             for (int wi = 0; wi < kNumVer; ++wi) {
-                double gm = bench_ms([&]() { restore_p(); cudaGraphLaunch(ex_ver[wi], stream); }, 12);
+                double gm = bench_ms([&]() { restore_p(); launch_pass(ex_ver[wi], pos, kVerWidths[wi]); }, 12);
                 std::printf("KPROF graph_M%d=%.3f ms (%.2f ms/row)\n", kVerWidths[wi], gm, gm / kVerWidths[wi]);
             }
             double gdf = bench_ms([&]() {
@@ -1196,9 +1264,9 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // DFSET <width|0=auto> [alpha]: retune verification width selection without reloading the model
+        // DFSET <width|0=auto> [beta]: retune verification width selection without reloading the model
         if (cmd == "DFSET") {
-            iss >> runner.fixed_df_width >> runner.df_alpha;
+            iss >> runner.fixed_df_width >> runner.df_beta;
             continue;
         }
 
@@ -1366,7 +1434,7 @@ int main(int argc, char** argv) {
                         ++n_gen;
                         break;
                     }
-                    int32_t acc[ember::glimmer::GlimmerRunner::kMaxVer];
+                    int32_t acc[ember::glimmer::kMaxVer];
                     int32_t bonus_tok = 0;
                     int n_acc = runner.spec_round_df(
                         next_tok, temp, top_p, top_k, rep_pen, pres_pen,
@@ -1406,8 +1474,9 @@ int main(int argc, char** argv) {
                         using namespace ember::glimmer;
                         cudaMemcpyAsync(runner.d_toks, &prev, sizeof(int32_t), cudaMemcpyHostToDevice, runner.stream);
                         gl_penalize_kernel<<<dim3((kVocab + 255) / 256, 1), 256, 0, runner.stream>>>(
-                            runner.d_logits_m, runner.d_last, runner.d_toks, n_gen - 1, rep_pen, pres_pen, runner.lm_head_n);
-                        gl_commit_history_kernel<<<1, 1, 0, runner.stream>>>(runner.d_last, runner.d_toks, n_gen - 1, 1);
+                            runner.d_logits_m, runner.d_last, runner.d_toks, runner.d_tree, rep_pen, pres_pen, runner.lm_head_n);
+                        GlPath one; one.n = 1;
+                        gl_commit_history_kernel<<<1, 1, 0, runner.stream>>>(runner.d_last, runner.d_toks, n_gen - 1, one);
                     }
                     if (penalties || stochastic) {
                         runner.fetch_topk_candidates(runner.d_logits_m, 1, stochastic ? top_k : 1);

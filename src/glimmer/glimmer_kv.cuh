@@ -7,15 +7,23 @@
 //         A whole chunk is stored before attention reads it, so the ring must hold the window of its first row too.
 //       * Half-split RoPE (theta = 500000.0) after weightless QK-norm (Q scaled by 3.87).
 //   - 13 Global Full-Attention layers (layer % 4 == 3):
-//       * Per-32-dim Q4_0 linear VRAM cache -> [13, max_seq, 2, 16] uint32 + [13, max_seq, 2, 4] half
-//         = 3.60 MiB per 1K tokens (468 MiB at 128K, 936 MiB at 256K — 100% pure VRAM, zero PCIe!).
+//       * Per-32-dim Q4_0 linear cache -> [13, max_seq, 2, 16] uint32 + [13, max_seq, 2, 4] half
+//         = 3.66 MiB per 1024 tokens (468 MiB at 128K). It is allocated last, from what VRAM is really left: all of it if
+//         that fits, else the first dev_ctx positions in VRAM and the rest in CUDA-mapped host RAM. Passes that reach the
+//         host part stream it, layer by layer, into a VRAM staging buffer while the sliding layers in between compute.
 //       * NoPE (zero rotary embedding!) after weightless QK-norm (Q scaled by 3.87).
 //
 // Every path is Split-K FlashDecoding over ABSOLUTE positions: which split a key belongs to, and the order in which it is
 // summed, depends only on its position. A row's result is therefore bit-identical for every verify width / prefill chunking.
+// That includes speculative trees: a row visits the keys of its own path at their LOGICAL positions p0 + depth, wherever the
+// node is stored, so tree verification reproduces plain M = 1 decoding exactly.
 
 #include "glimmer_kernels.cuh"
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace ember::glimmer {
 
@@ -38,49 +46,100 @@ struct GlimmerHybridKv {
     half* d_swa_k = nullptr; // [39, kSwaRing, 2, 128]
     half* d_swa_v = nullptr; // [39, kSwaRing, 2, 128]
 
-    // 13 Global NoPE layers (Q4_0 linear VRAM, max_seq slots)
-    // Per head (128 dims): 4 groups of 32 dims -> 16 uint32 (8 nibbles/u32 = 128 nibbles = 64B) + 4 half scales (8B)
-    uint32_t* d_full_kq = nullptr; // [13, max_seq, 2, 16]
-    uint32_t* d_full_vq = nullptr; // [13, max_seq, 2, 16]
-    half*     d_full_ks = nullptr; // [13, max_seq, 2, 4]
-    half*     d_full_vs = nullptr; // [13, max_seq, 2, 4]
+    // 13 Global NoPE layers (Q4_0). Per head (128 dims): 16 uint32 (one nibble per dim) + 4 half scales (32 dims each).
+    // Each side is one block: [13, n, 2, 16] kq | same vq | [13, n, 2, 4] ks | same vs, n = dev_ctx or max_seq - dev_ctx.
+    int   dev_ctx   = 0;             // positions [0, dev_ctx) in VRAM, multiple of 16 (attention reads 16-key tiles)
+    void* d_full    = nullptr;
+    void* h_full    = nullptr;       // host pointer of the mapped part
+    void* hd_full   = nullptr;       // its device alias
+    void* d_stage   = nullptr;       // one layer of the host part
+    static constexpr size_t kQWords = kKvHeads * 16, kScales = kKvHeads * 4;              // per layer and position
+    static constexpr size_t kFullBytes = 2 * (kQWords * 4 + kScales * 2);                 // K + V, per layer and position
+    static constexpr int    kDevStep = 1024, kDevMin = 8192;
+    static_assert(kDevMin >= kTcMinPos + kMaxVer); // passes that stream use Tensor Core attention only
 
     size_t vram_bytes = 0;
 
-    bool init(int max_ctx) {
+    // Pointers of one layer (block of n positions starting at position `first`), shifted to absolute positions
+    static GlFullKv::Side side(void* base, int n, int first, int layer, int layers = kFullLayers) {
+        GlFullKv::Side r{};
+        if (!base) return r;
+        const size_t q = (size_t)layers * n * kQWords, sc = (size_t)layers * n * kScales;
+        const ptrdiff_t at = (ptrdiff_t)layer * n - first;
+        uint32_t* w = static_cast<uint32_t*>(base);
+        half*     h = reinterpret_cast<half*>(w + 2 * q);
+        r.kq = w + at * (ptrdiff_t)kQWords; r.vq = r.kq + q;
+        r.ks = h + at * (ptrdiff_t)kScales; r.vs = r.ks + sc;
+        return r;
+    }
+    GlFullKv full(int layer) const {
+        const int n = max_seq - dev_ctx;
+        return {side(d_full, dev_ctx, 0, layer), side(d_stage, n, dev_ctx, 0, 1), side(hd_full, n, dev_ctx, layer), dev_ctx};
+    }
+
+    // `reserve`: VRAM that has to stay free after this call (graph instantiation + WDDM headroom)
+    bool init(int max_ctx, size_t reserve) {
         max_seq = max_ctx;
         vram_bytes = 0;
-        auto av = [&](auto** p, size_t n) -> bool {
-            const size_t b = n * sizeof(**p);
-            if (cudaMalloc(p, b) != cudaSuccess) return false;
-            cudaMemset(*p, 0, b);
-            vram_bytes += b;
-            return true;
-        };
-        const size_t swa_elems  = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
-        const size_t full_q_el  = (size_t)kFullLayers * max_seq * kKvHeads * 16;
-        const size_t full_s_el  = (size_t)kFullLayers * max_seq * kKvHeads * 4;
-
-        if (!av(&d_swa_k, swa_elems) || !av(&d_swa_v, swa_elems) ||
-            !av(&d_full_kq, full_q_el) || !av(&d_full_vq, full_q_el) ||
-            !av(&d_full_ks, full_s_el) || !av(&d_full_vs, full_s_el)) {
-            free_all();
-            return false;
+        const size_t swa_elems = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
+        for (half** p : {&d_swa_k, &d_swa_v}) {
+            if (cudaMalloc(p, swa_elems * sizeof(half)) != cudaSuccess) { free_all(); return false; }
+            cudaMemset(*p, 0, swa_elems * sizeof(half));
+            vram_bytes += swa_elems * sizeof(half);
+        }
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const size_t per_pos = (size_t)kFullLayers * kFullBytes;
+        const size_t budget  = free_b > reserve ? free_b - reserve : 0;
+        // VRAM for a split at n: n positions of all layers + the staging buffer, i.e. the other positions of one layer
+        const ptrdiff_t fits = ((ptrdiff_t)budget - (ptrdiff_t)(kFullBytes * max_seq)) / (ptrdiff_t)(per_pos - kFullBytes);
+        dev_ctx = max_seq;
+        if (const char* e = std::getenv("EMBER_KV_DEV_CTX")) dev_ctx = std::min(max_seq, std::max(kDevMin, std::atoi(e) / kDevStep * kDevStep));
+        else if (budget < per_pos * max_seq) dev_ctx = std::min(max_seq, std::max(kDevMin, (int)std::max<ptrdiff_t>(fits, 0) / kDevStep * kDevStep));
+        const size_t dev_bytes = per_pos * dev_ctx, host_bytes = per_pos * (max_seq - dev_ctx), stage_bytes = host_bytes / kFullLayers;
+        if (cudaMalloc(&d_full, dev_bytes) != cudaSuccess) { free_all(); return false; }
+        cudaMemset(d_full, 0, dev_bytes);
+        vram_bytes += dev_bytes;
+        if (host_bytes) {
+            if (cudaHostAlloc(&h_full, host_bytes, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer(&hd_full, h_full, 0) != cudaSuccess ||
+                cudaMalloc(&d_stage, stage_bytes) != cudaSuccess) { free_all(); return false; }
+            std::memset(h_full, 0, host_bytes);
+            cudaMemset(d_stage, 0, stage_bytes);
+            vram_bytes += stage_bytes;
         }
         std::fprintf(stderr,
-                     "[GLIMMER-KV] Pure-VRAM hybrid KV ready: max_ctx=%d (39 SWA FP16=%.1f MiB + 13 Global Q4=%.1f MiB = %.1f MiB total)\n",
-                     max_seq,
-                     (2.0 * swa_elems * 2) / 1048576.0,
-                     (2.0 * full_q_el * 4 + 2.0 * full_s_el * 2) / 1048576.0,
-                     vram_bytes / 1048576.0);
+                     "[GLIMMER-KV] Hybrid KV ready: max_ctx=%d (39 SWA FP16=%.1f MiB + 13 Global Q4: %d positions in VRAM=%.1f MiB, %d in mapped host RAM=%.1f MiB + %.1f MiB VRAM staging)\n",
+                     max_seq, (2.0 * swa_elems * 2) / 1048576.0, dev_ctx, dev_bytes / 1048576.0, max_seq - dev_ctx, host_bytes / 1048576.0,
+                     stage_bytes / 1048576.0);
         return true;
     }
 
     void free_all() {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        cf(d_swa_k); cf(d_swa_v);
-        cf(d_full_kq); cf(d_full_vq); cf(d_full_ks); cf(d_full_vs);
+        cf(d_swa_k); cf(d_swa_v); cf(d_full); cf(d_stage);
+        if (h_full) { cudaFreeHost(h_full); h_full = hd_full = nullptr; }
         vram_bytes = 0;
+    }
+
+    // Copy positions [0, n) of all global layers between the cache and one packed host block of n * kFullBytes * 13 bytes
+    void copy_full(void* host_block, int n, bool save, cudaStream_t st) const {
+        for (int l = 0; l < kFullLayers; ++l) {
+            const GlFullKv kv = full(l);
+            const GlFullKv::Side snap = side(host_block, n, 0, l), cold = side(h_full, max_seq - dev_ctx, dev_ctx, l);
+            const int nd = std::min(n, dev_ctx);
+            auto part = [&](auto* c_dev, auto* c_host, auto* s, size_t per) {
+                const size_t b = sizeof(*s) * per;
+                if (save) cudaMemcpyAsync(s, c_dev, b * nd, cudaMemcpyDeviceToHost, st);
+                else      cudaMemcpyAsync(c_dev, s, b * nd, cudaMemcpyHostToDevice, st);
+                if (n > nd) { // the stream is idle here: see save_snapshot / try_restore_prefix
+                    if (save) std::memcpy(s + per * nd, c_host + per * nd, b * (n - nd));
+                    else      std::memcpy(c_host + per * nd, s + per * nd, b * (n - nd));
+                }
+            };
+            part(kv.vram.kq, cold.kq, snap.kq, kQWords); part(kv.vram.vq, cold.vq, snap.vq, kQWords);
+            part(kv.vram.ks, cold.ks, snap.ks, kScales); part(kv.vram.vs, cold.vs, snap.vs, kScales);
+        }
     }
 
     void clear(cudaStream_t st) {
@@ -90,76 +149,116 @@ struct GlimmerHybridKv {
 };
 
 // =============================================================================
-// 1. Decode / verify on sliding layers: one block serves 1 query head, 1 split and up to M_TILE rows, so every K/V vector
-//    is loaded once for all rows. Grid: kHeads * kAttnSplits = 256 blocks, 256 threads (8 warps).
-//    Both FP32 kernels here serve rows in front of kTcMinPos and fill the first kAttnSplits of kTcSplits partials.
+// 1. Decode / verify in FP32: one block serves 1 query head, 1 split and up to M_TILE rows, so every K/V vector is loaded
+//    once for all rows. Grid: dim3(kHeads * kAttnSplits = 256, ceil(M / M_TILE)), 256 threads (8 warps).
+//    Serves rows in front of kTcMinPos and fills the first kAttnSplits of kTcSplits partials.
 // =============================================================================
-// One lane's 4 dims of a split's sum; the splits these kernels do not have get weight 0.
-__device__ __forceinline__ void gl_put_attn_partial(float* part_o, float* part_ml, int r, int h, int split, const float4& a, float m, float l) {
-    const int lane = threadIdx.x & 31;
-    const size_t at = ((size_t)r * kHeads + h) * kTcSplits + split;
-    reinterpret_cast<float4*>(part_o + at * kHeadDim)[lane] = a;
-    if (lane == 0) { part_ml[at * 2] = m; part_ml[at * 2 + 1] = l; }
-    else if (lane * kAttnSplits + split < kTcSplits) part_ml[(at + lane * kAttnSplits) * 2 + 1] = 0.0f;
-}
+struct GlAttnFp {
+    const float   *q;              // [rows, 4096]
+    const half    *swa_k, *swa_v;  // [kSwaRing, 2, 128]
+    GlFullKv       full;
+    float         *part_o;         // [rows, 32, kTcSplits, 128]
+    float         *part_ml;        // [rows, 32, kTcSplits, 2]
+    const int32_t *d_pos;
+    const GlTree  *tree;
+    int            rows;
+};
 
-template <int M_TILE>
-__global__ void gl_attn_swa_fp16_kernel(
-    const float* __restrict__   q_m,       // [total_rows, 4096]
-    const half* __restrict__    swa_k,     // [kSwaRing, 2, 128]
-    const half* __restrict__    swa_v,     // [kSwaRing, 2, 128]
-    float* __restrict__         part_o,    // [M_TILE, 32, kTcSplits, 128]
-    float* __restrict__         part_ml,   // [M_TILE, 32, kTcSplits, 2]
-    const int32_t* __restrict__ d_pos,
-    int                         row_off) {
-    const int split = blockIdx.x % kAttnSplits;
-    const int h     = blockIdx.x / kAttnSplits;
+template <bool FULL, int M_TILE>
+__global__ void gl_attn_fp32_kernel(GlAttnFp a) {
+    const int split = blockIdx.x % kAttnSplits, h = blockIdx.x / kAttnSplits, row0 = blockIdx.y * M_TILE;
     const int kh    = h / (kHeads / kKvHeads); // 16 Q heads per KV head!
-    const int warp  = threadIdx.x >> 5;
-    const int lane  = threadIdx.x & 31;
-
-    const int pos0 = (*d_pos) + row_off;
-    const int n_valid = min(M_TILE, kTcMinPos - pos0);
-    if (n_valid <= 0) return;
-    const int last = pos0 + n_valid - 1;
-    const int lo   = max(0, pos0 - (kWindow - 1));
+    const int warp  = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int p0    = *a.d_pos;
     constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128) (qk_scale 3.87 already folded into Q!)
 
     float4 q[M_TILE], acc[M_TILE];
     float  mx[M_TILE], ls[M_TILE];
+    int    qp[M_TILE]; // logical position of a row, -1: not served here
+    int    last = -1;
     #pragma unroll
     for (int r = 0; r < M_TILE; ++r) {
-        q[r]   = reinterpret_cast<const float4*>(q_m + (size_t)(row_off + r) * kQDim + h * kHeadDim)[lane];
+        const int m = row0 + r;
+        qp[r] = m < a.rows ? p0 + a.tree->depth[m] : -1;
+        if (qp[r] >= kTcMinPos) qp[r] = -1;
+        last   = max(last, qp[r]);
+        q[r]   = qp[r] >= 0 ? reinterpret_cast<const float4*>(a.q + (size_t)m * kQDim + h * kHeadDim)[lane] : make_float4(0, 0, 0, 0);
         acc[r] = make_float4(0, 0, 0, 0);
         mx[r]  = -1e30f;
         ls[r]  = 0.0f;
     }
+    if (last < 0) return;
 
-    // Start on a multiple of 64 so that a key's split and warp do not depend on row_off / M_TILE (rows mask p < lo).
-    for (int p = (lo & ~(8 * kAttnSplits - 1)) + split * 8 + warp; p <= last; p += 8 * kAttnSplits) {
-        const size_t at = ((size_t)(p % kSwaRing) * kKvHeads + kh) * kHeadDim;
-        const uint2 kw = reinterpret_cast<const uint2*>(swa_k + at)[lane];
-        const uint2 vw = reinterpret_cast<const uint2*>(swa_v + at)[lane];
-        const float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&kw.x));
-        const float2 k1 = __half22float2(*reinterpret_cast<const half2*>(&kw.y));
-        const float2 v0 = __half22float2(*reinterpret_cast<const half2*>(&vw.x));
-        const float2 v1 = __half22float2(*reinterpret_cast<const half2*>(&vw.y));
+    struct Kv { float4 k, v; };
+    auto load = [&](int slot) {
+        Kv e;
+        if constexpr (FULL) {
+            // 4 consecutive dims = one half-word of uint32[16] + the scale of their 32-dim group
+            const GlFullKv::Side& kv = a.full.at(slot);
+            const size_t at = (size_t)slot * kKvHeads + kh;
+            const uint32_t kp = __ldg(kv.kq + at * 16 + (lane >> 1)) >> ((lane & 1) * 16);
+            const uint32_t vp = __ldg(kv.vq + at * 16 + (lane >> 1)) >> ((lane & 1) * 16);
+            const float ks = __half2float(__ldg(kv.ks + at * 4 + (lane >> 3))), vs = __half2float(__ldg(kv.vs + at * 4 + (lane >> 3)));
+            auto dq = [](uint32_t w, float sc) {
+                return make_float4((float)((int)(w & 15u) - 8) * sc,        (float)((int)((w >> 4) & 15u) - 8) * sc,
+                                   (float)((int)((w >> 8) & 15u) - 8) * sc, (float)((int)((w >> 12) & 15u) - 8) * sc);
+            };
+            e.k = dq(kp, ks); e.v = dq(vp, vs);
+        } else {
+            const size_t at = ((size_t)(slot % kSwaRing) * kKvHeads + kh) * kHeadDim + lane * 4;
+            e.k = gl_load_h4(a.swa_k + at); e.v = gl_load_h4(a.swa_v + at);
+        }
+        return e;
+    };
+    // Online softmax: one key for all rows at once, without branches, so that the rows' shuffles overlap. A row that skips the
+    // key keeps its state bit for bit. The FMAs are spelled out: the rounding of every step is part of the result.
+    auto visit = [&](const Kv (&e)[M_TILE], const bool (&use)[M_TILE]) {
+        float s[M_TILE];
+        #pragma unroll
+        for (int r = 0; r < M_TILE; ++r)
+            s[r] = __fmaf_rn(q[r].w, e[r].k.w, __fmaf_rn(q[r].z, e[r].k.z, __fmaf_rn(q[r].x, e[r].k.x, __fmul_rn(q[r].y, e[r].k.y))));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float t[M_TILE];
+            #pragma unroll
+            for (int r = 0; r < M_TILE; ++r) t[r] = __shfl_xor_sync(0xffffffffu, s[r], o);
+            #pragma unroll
+            for (int r = 0; r < M_TILE; ++r) s[r] += t[r];
+        }
         #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
-            const int qp = pos0 + r;
-            if (r >= n_valid || p > qp || p <= qp - kWindow) continue;
-            const float s = gl_wsum(q[r].x * k0.x + q[r].y * k0.y + q[r].z * k1.x + q[r].w * k1.y) * kScale;
-            float w = 1.0f;
-            if (s > mx[r]) {
-                const float f = expf(mx[r] - s);
-                acc[r].x *= f; acc[r].y *= f; acc[r].z *= f; acc[r].w *= f;
-                ls[r] *= f; mx[r] = s;
-            } else {
-                w = expf(s - mx[r]);
-            }
-            ls[r] += w;
-            acc[r].x += w * v0.x; acc[r].y += w * v0.y; acc[r].z += w * v1.x; acc[r].w += w * v1.y;
+            s[r] *= kScale;
+            const bool  up = s[r] > mx[r];
+            const float x  = expf(up ? mx[r] - s[r] : s[r] - mx[r]);
+            const float f = use[r] && up ? x : 1.0f, w = use[r] ? (up ? 1.0f : x) : 0.0f;
+            if (use[r] && up) mx[r] = s[r];
+            ls[r]    = __fadd_rn(__fmul_rn(ls[r], f), w);
+            acc[r].x = __fmaf_rn(w, e[r].v.x, __fmul_rn(acc[r].x, f)); acc[r].y = __fmaf_rn(w, e[r].v.y, __fmul_rn(acc[r].y, f));
+            acc[r].z = __fmaf_rn(w, e[r].v.z, __fmul_rn(acc[r].z, f)); acc[r].w = __fmaf_rn(w, e[r].v.w, __fmul_rn(acc[r].w, f));
         }
+    };
+
+    // Start on a multiple of 64 so that a key's split and warp depend on nothing but its position (rows mask what they skip)
+    constexpr int kStep = 8 * kAttnSplits;
+    static_assert(kStep >= kTreeDepth); // the tail below is at most one key per warp
+    int p = (FULL ? 0 : max(0, p0 - (kWindow - 1)) & ~(kStep - 1)) + split * 8 + warp;
+    Kv   e[M_TILE], next;
+    bool use[M_TILE];
+    if (p < p0) next = load(p);
+    for (; p < p0; p += kStep) { // committed keys, shared by all rows; the next one is always in flight
+        const Kv cur = next;
+        if (p + kStep < p0) next = load(p + kStep);
+        #pragma unroll
+        for (int r = 0; r < M_TILE; ++r) { e[r] = cur; use[r] = p < qp[r] && (FULL || p > qp[r] - kWindow); }
+        visit(e, use);
+    }
+    if (p <= last) { // keys of this pass: position p belongs to a different node for every row
+        #pragma unroll
+        for (int r = 0; r < M_TILE; ++r) {
+            use[r] = p <= qp[r];
+            e[r]   = load(p0 + (use[r] ? a.tree->anc[row0 + r][p - p0] : 0));
+        }
+        visit(e, use);
     }
 
     __shared__ float  sm[8][M_TILE], sl[8][M_TILE];
@@ -169,114 +268,13 @@ __global__ void gl_attn_swa_fp16_kernel(
         for (int r = 0; r < M_TILE; ++r) { sm[warp][r] = mx[r]; sl[warp][r] = ls[r]; }
     }
     __syncthreads();
-    for (int r = 0; r < n_valid; ++r) {
-        sa[warp][lane] = acc[r];
-        __syncthreads();
-        if (warp == 0) {
-            float m = -1e30f, l = 0.0f;
-            float4 a = make_float4(0, 0, 0, 0);
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w][r]);
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                const float f = (sl[w][r] > 0.0f) ? expf(sm[w][r] - m) : 0.0f;
-                const float4 sv = sa[w][lane];
-                l += f * sl[w][r];
-                a.x += f * sv.x; a.y += f * sv.y; a.z += f * sv.z; a.w += f * sv.w;
-            }
-            gl_put_attn_partial(part_o, part_ml, r, h, split, a, m, l);
-        }
-        __syncthreads();
-    }
-}
-
-// Decode / verify on global layers.
-// Lane 0..31 reads 4 consecutive dims = 1 half-word (4 nibbles) of uint32[16] + group scale half[4]!
-template <int M_TILE>
-__global__ void gl_attn_full_q4_kernel(
-    const float* __restrict__   q_m,
-    const uint32_t* __restrict__ full_kq,  // [max_seq, 2, 16]
-    const half* __restrict__    full_ks,   // [max_seq, 2, 4]
-    const uint32_t* __restrict__ full_vq,  // [max_seq, 2, 16]
-    const half* __restrict__    full_vs,   // [max_seq, 2, 4]
-    float* __restrict__         part_o,
-    float* __restrict__         part_ml,
-    const int32_t* __restrict__ d_pos,
-    int                         row_off) {
-    const int split = blockIdx.x % kAttnSplits;
-    const int h     = blockIdx.x / kAttnSplits;
-    const int kh    = h / (kHeads / kKvHeads);
-    const int warp  = threadIdx.x >> 5;
-    const int lane  = threadIdx.x & 31;
-    const int u_idx = lane >> 1;      // 0..15 (each uint32 holds 8 nibbles = 2 lanes of 4 floats!)
-    const int hi4   = (lane & 1) * 16; // 0 or 16 bit shift inside uint32
-    const int g_idx = lane >> 3;      // 0..3 (per-32-dim scale index)
-
-    const int pos0 = (*d_pos) + row_off;
-    const int n_valid = min(M_TILE, kTcMinPos - pos0);
-    if (n_valid <= 0) return;
-    const int last = pos0 + n_valid - 1;
-    constexpr float kScale = 0.08838834764831845f;
-
-    float4 q[M_TILE], acc[M_TILE];
-    float  mx[M_TILE], ls[M_TILE];
-    #pragma unroll
     for (int r = 0; r < M_TILE; ++r) {
-        q[r]   = (r < n_valid) ? reinterpret_cast<const float4*>(q_m + (size_t)(row_off + r) * kQDim + h * kHeadDim)[lane]
-                               : make_float4(0, 0, 0, 0);
-        acc[r] = make_float4(0, 0, 0, 0);
-        mx[r]  = -1e30f;
-        ls[r]  = 0.0f;
-    }
-
-    for (int p = split * 8 + warp; p <= last; p += 8 * kAttnSplits) {
-        const size_t q_at = ((size_t)p * kKvHeads + kh) * 16 + u_idx;
-        const size_t s_at = ((size_t)p * kKvHeads + kh) * 4 + g_idx;
-        const uint32_t kpack = (__ldg(full_kq + q_at) >> hi4);
-        const uint32_t vpack = (__ldg(full_vq + q_at) >> hi4);
-        const float ks = __half2float(__ldg(full_ks + s_at));
-        const float vs = __half2float(__ldg(full_vs + s_at));
-
-        const float kx = (float)((int)( kpack        & 15u) - 8) * ks;
-        const float ky = (float)((int)((kpack >>  4) & 15u) - 8) * ks;
-        const float kz = (float)((int)((kpack >>  8) & 15u) - 8) * ks;
-        const float kw = (float)((int)((kpack >> 12) & 15u) - 8) * ks;
-
-        const float vx = (float)((int)( vpack        & 15u) - 8) * vs;
-        const float vy = (float)((int)((vpack >>  4) & 15u) - 8) * vs;
-        const float vz = (float)((int)((vpack >>  8) & 15u) - 8) * vs;
-        const float vw = (float)((int)((vpack >> 12) & 15u) - 8) * vs;
-
-        #pragma unroll
-        for (int r = 0; r < M_TILE; ++r) {
-            if (r >= n_valid || p > pos0 + r) continue;
-            const float s = gl_wsum(q[r].x * kx + q[r].y * ky + q[r].z * kz + q[r].w * kw) * kScale;
-            float w = 1.0f;
-            if (s > mx[r]) {
-                const float f = expf(mx[r] - s);
-                acc[r].x *= f; acc[r].y *= f; acc[r].z *= f; acc[r].w *= f;
-                ls[r] *= f; mx[r] = s;
-            } else {
-                w = expf(s - mx[r]);
-            }
-            ls[r] += w;
-            acc[r].x += w * vx; acc[r].y += w * vy; acc[r].z += w * vz; acc[r].w += w * vw;
-        }
-    }
-
-    __shared__ float  sm[8][M_TILE], sl[8][M_TILE];
-    __shared__ float4 sa[8][32];
-    if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < M_TILE; ++r) { sm[warp][r] = mx[r]; sl[warp][r] = ls[r]; }
-    }
-    __syncthreads();
-    for (int r = 0; r < n_valid; ++r) {
+        if (qp[r] < 0) continue;
         sa[warp][lane] = acc[r];
         __syncthreads();
         if (warp == 0) {
             float m = -1e30f, l = 0.0f;
-            float4 a = make_float4(0, 0, 0, 0);
+            float4 o = make_float4(0, 0, 0, 0);
             #pragma unroll
             for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w][r]);
             #pragma unroll
@@ -284,9 +282,13 @@ __global__ void gl_attn_full_q4_kernel(
                 const float f = (sl[w][r] > 0.0f) ? expf(sm[w][r] - m) : 0.0f;
                 const float4 sv = sa[w][lane];
                 l += f * sl[w][r];
-                a.x += f * sv.x; a.y += f * sv.y; a.z += f * sv.z; a.w += f * sv.w;
+                o.x += f * sv.x; o.y += f * sv.y; o.z += f * sv.z; o.w += f * sv.w;
             }
-            gl_put_attn_partial(part_o, part_ml, r, h, split, a, m, l);
+            // One lane's 4 dims of the split's sum; the splits this kernel does not have get weight 0.
+            const size_t at = ((size_t)(row0 + r) * kHeads + h) * kTcSplits + split;
+            reinterpret_cast<float4*>(a.part_o + at * kHeadDim)[lane] = o;
+            if (lane == 0) { a.part_ml[at * 2] = m; a.part_ml[at * 2 + 1] = l; }
+            else if (lane * kAttnSplits + split < kTcSplits) a.part_ml[(at + lane * kAttnSplits) * 2 + 1] = 0.0f;
         }
         __syncthreads();
     }
@@ -307,14 +309,14 @@ __global__ void gl_attn_full_q4_kernel(
 struct GlAttnTc {
     const float    *q;            // [rows, 4096]
     const half     *swa_k, *swa_v; // [kSwaRing, 2, 128]
-    const uint32_t *kq, *vq;      // [max_seq, 2, 16]
-    const half     *ks, *vs;      // [max_seq, 2, 4]
+    GlFullKv        full;
     float          *part_o;       // [rows, 32, splits, 128]
     float          *part_ml;      // [rows, 32, splits, 2]
     const int      *d_pos;
-    const int      *valid_rows;   // nullptr: all rows
+    const int      *valid_rows;   // wide prefill; nullptr: all rows
+    const GlTree   *tree;         // decode
     int             rows, splits;
-    int             min_pos;      // rows in front of this position belong to gl_attn_full_q4_kernel
+    int             min_pos;      // rows in front of this position belong to gl_attn_fp32_kernel
 };
 
 // SMEM tiles are blocks of 64 words (8 lanes-groups x 4 x one 8-byte B operand) padded to 66: loads stay conflict-free with
@@ -341,11 +343,35 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t4 = lane & 3;
     const int rows = a.valid_rows ? min(a.rows, *a.valid_rows) : a.rows;
     const int  row    = row0 + warp;
-    const int  base   = *a.d_pos, qp = base + row;
-    const int  last   = base + min(row0 + 8, rows) - 1;
-    if (row0 >= rows || last < a.min_pos) return;
+    const int  base   = *a.d_pos;
+    if (row0 >= rows) return;
+    // Decode: tiles that reach past `base` hold keys of this pass, and every path through the tree has its own version of
+    // them. Rows whose path is a prefix of another row's path share that row's version: lead = deepest such row of the group.
+    int qp, last;
+    uint32_t leads = 0u; // rows of the group whose version is needed
+    int my_lead = -1;
+    if constexpr (PRECISE) {
+        const GlTree& t = *a.tree;
+        qp = row < rows ? base + t.depth[row] : -1;
+        last = -1;
+        #pragma unroll 1
+        for (int r = row0; r < min(row0 + 8, rows); ++r) {
+            const int d = t.depth[r];
+            int lead = r;
+            #pragma unroll 1
+            for (int o = row0; o < min(row0 + 8, rows); ++o)
+                if (t.depth[o] > t.depth[lead] && t.anc[o][d] == r) lead = o;
+            leads |= 1u << (lead - row0);
+            if (r == row) my_lead = lead;
+            last = max(last, base + d);
+        }
+    } else {
+        qp = base + row;
+        last = base + min(row0 + 8, rows) - 1;
+    }
+    if (last < a.min_pos) return;
     const bool active = row < rows && qp >= a.min_pos;
-    const int  first  = FULL ? 0 : max(0, base + row0 - (kWindow - 1));
+    const int  first  = FULL ? 0 : max(0, base + (PRECISE ? 0 : row0) - (kWindow - 1));
     constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128)
     constexpr float kLogP  = 6.931471805599453f;   // probabilities are scaled by 1024 to stay clear of FP16 subnormals
 
@@ -400,16 +426,20 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     // Each lane carries 8 dims of one key: lanes 0-15 key 2 * warp, lanes 16-31 key 2 * warp + 1.
     const int word = lane & 15, ki = warp * 2 + (lane >> 4);
     struct Raw { uint4 k, v; };
-    auto load = [&](int tile) {
+    auto load = [&](int tile, int lead) { // lead < 0: committed keys only
         Raw r;
         uint4 &rk = r.k, &rv = r.v;
-        const int p = tile * 16 + ki;
+        int p = tile * 16 + ki;
+        if constexpr (PRECISE) {
+            if (lead >= 0 && p >= base) p = base + (p - base <= a.tree->depth[lead] ? a.tree->anc[lead][p - base] : 0); // else masked
+        }
         if constexpr (FULL) {
             const size_t at = (size_t)p * kKvHeads + kh;
-            rk.x = __ldg(a.kq + at * 16 + word);
-            rv.x = __ldg(a.vq + at * 16 + word);
-            rk.y = __ldg(reinterpret_cast<const uint16_t*>(a.ks) + at * 4 + (word >> 2));
-            rv.y = __ldg(reinterpret_cast<const uint16_t*>(a.vs) + at * 4 + (word >> 2));
+            const GlFullKv::Side& kv = a.full.at(p);
+            rk.x = __ldg(kv.kq + at * 16 + word);
+            rv.x = __ldg(kv.vq + at * 16 + word);
+            rk.y = __ldg(reinterpret_cast<const uint16_t*>(kv.ks) + at * 4 + (word >> 2));
+            rv.y = __ldg(reinterpret_cast<const uint16_t*>(kv.vs) + at * 4 + (word >> 2));
         } else {
             const size_t at = ((size_t)(p % kSwaRing) * kKvHeads + kh) * kHeadDim + word * 8;
             rk = __ldg(reinterpret_cast<const uint4*>(a.swa_k + at));
@@ -467,22 +497,45 @@ void gl_attn_tc_kernel(GlAttnTc a) {
         }
     };
 
-    // First tile >= first / 16 that belongs to this split
-    int tile = first >> 4;
-    tile += (split - tile % a.splits + a.splits) % a.splits;
+    // Work items of this split: every a.splits-th tile from first / 16 on. In decode a tile that holds keys of this pass is
+    // one item per version (at most one such tile per split: they are neighbours).
+    struct Item { int tile, lead; };
     const int tile_end = last >> 4;
+    auto from_tile = [&](int t) -> Item {
+        if constexpr (PRECISE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(leads) - 1}; }
+        return {t, -1};
+    };
+    auto after = [&](const Item& i) -> Item {
+        if constexpr (PRECISE) {
+            if (i.lead >= 0) {
+                const uint32_t rest = leads & (0xfffffffeu << (i.lead - row0));
+                if (rest) return {i.tile, row0 + __ffs(rest) - 1};
+            }
+        }
+        return from_tile(i.tile + a.splits);
+    };
+    int t0 = first >> 4;
+    t0 += (split - t0 % a.splits + a.splits) % a.splits;
     int buf = 0;
-    Raw ahead[kAhead];
+    Item item[kAhead + 1]; // [0] is multiplied while [1..] are in flight
+    Raw  ahead[kAhead];
+    item[0] = from_tile(t0);
     #pragma unroll
-    for (int i = 0; i < kAhead; ++i) if (tile + i * a.splits <= tile_end) ahead[i] = load(tile + i * a.splits);
-    if (tile <= tile_end) park(0, ahead[0]);
-    for (; tile <= tile_end; tile += a.splits, buf ^= 1) {
-        const bool more = tile + a.splits <= tile_end;
+    for (int i = 0; i < kAhead; ++i) item[i + 1] = after(item[i]);
+    #pragma unroll
+    for (int i = 0; i < kAhead; ++i) if (item[i].tile <= tile_end) ahead[i] = load(item[i].tile, item[i].lead);
+    if (item[0].tile <= tile_end) park(0, ahead[0]);
+    for (; item[0].tile <= tile_end; buf ^= 1) {
+        const int  tile = item[0].tile;
+        const bool mine = active && (item[0].lead < 0 || item[0].lead == my_lead), more = item[1].tile <= tile_end;
         #pragma unroll
         for (int i = 0; i + 1 < kAhead; ++i) ahead[i] = ahead[i + 1];
-        if (tile + kAhead * a.splits <= tile_end) ahead[kAhead - 1] = load(tile + kAhead * a.splits);
+        if (item[kAhead].tile <= tile_end) ahead[kAhead - 1] = load(item[kAhead].tile, item[kAhead].lead);
+        #pragma unroll
+        for (int i = 0; i < kAhead; ++i) item[i] = item[i + 1];
+        item[kAhead] = after(item[kAhead]);
         __syncthreads();
-        if (active) {
+        if (mine) {
             float s[2][4] = {};
             const uint32_t* pk = sk[buf] + lane * 2;
             if constexpr (Q8) {
@@ -588,6 +641,68 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     if (t4 == 0) {
         *reinterpret_cast<float2*>(a.part_ml + at0 * 2) = make_float2(mx0, l0);
         *reinterpret_cast<float2*>(a.part_ml + at1 * 2) = make_float2(mx1, l1);
+    }
+}
+
+// =============================================================================
+// 3. After a tree round: move the K/V of the accepted path from slots p0 + path[k] to p0 + k (path[k] >= k, ascending, and
+//    one thread moves its bytes for all k in order, so nothing is overwritten before it is read).
+//    Grid: kLayers, 128 threads.
+// =============================================================================
+struct GlCompact {
+    half    *swa_k, *swa_v;           // [39, kSwaRing, 2, 128]
+    GlFullKv full0, full1;            // global layers 0 and 1: the others follow at the same distance
+};
+__global__ void gl_kv_compact_kernel(GlCompact a, GlPath path, int p0) {
+    const int l = blockIdx.x, t = threadIdx.x;
+    if ((l & 3) != 3) {
+        uint2* c = reinterpret_cast<uint2*>((t & 1 ? a.swa_v : a.swa_k) + (size_t)(l - (l >> 2)) * kSwaRing * kKvHeads * kHeadDim) + (t >> 1);
+        constexpr size_t row = kKvHeads * kHeadDim / 4; // 64 x 8 bytes
+        for (int k = 1; k < path.n; ++k)
+            if (path.node[k] != k) c[(size_t)((p0 + k) % kSwaRing) * row] = c[(size_t)((p0 + path.node[k]) % kSwaRing) * row];
+    } else if (t < 72) {
+        auto word = [&](int pos) -> uint32_t* { // 32 nibble words + 4 x 2 scales, K then V
+            const bool hot = pos < a.full0.dev;
+            const GlFullKv::Side &s0 = hot ? a.full0.vram : a.full0.host, &s1 = hot ? a.full1.vram : a.full1.host;
+            const ptrdiff_t fl = l >> 2;
+            if (t < 64) {
+                uint32_t* b = t & 1 ? s0.vq : s0.kq;
+                return b + fl * (s1.kq - s0.kq) + (ptrdiff_t)pos * 32 + (t >> 1);
+            }
+            half* b = t & 1 ? s0.vs : s0.ks;
+            return reinterpret_cast<uint32_t*>(b + fl * (s1.ks - s0.ks) + (ptrdiff_t)pos * 8) + ((t - 64) >> 1);
+        };
+        for (int k = 1; k < path.n; ++k)
+            if (path.node[k] != k) *word(p0 + k) = *word(p0 + path.node[k]);
+    }
+}
+
+// =============================================================================
+// 4. Host part of one global layer, positions [dev, *d_pos), -> staging buffer. A kernel rather than a copy node: WDDM runs
+//    copy nodes and kernels of a graph one after the other, while this leaves all but kStageBlocks CTA slots to the sliding
+//    layers on the other branch. Grid: kStageBlocks, 256 threads.
+// =============================================================================
+constexpr int kStageBlocks = 8;
+__global__ void gl_kv_stage_kernel(GlFullKv kv, const int *d_pos) {
+    const int n = *d_pos - kv.dev;
+    if (n <= 0) return;
+    // 18 chunks of 16 bytes per position: 8 kq, 8 vq, 1 ks, 1 vs
+    auto chunk = [&](const GlFullKv::Side& s, size_t i) -> uint4* {
+        const size_t q = (size_t)n * 8, first = kv.dev;
+        if (i < q)         return reinterpret_cast<uint4*>(s.kq + first * 32) + i;
+        if (i < 2 * q)     return reinterpret_cast<uint4*>(s.vq + first * 32) + (i - q);
+        if (i < 2 * q + n) return reinterpret_cast<uint4*>(s.ks + first * 8) + (i - 2 * q);
+        return reinterpret_cast<uint4*>(s.vs + first * 8) + (i - 2 * q - n);
+    };
+    constexpr int kAhead = 4; // loads in flight per thread
+    constexpr size_t kStride = (size_t)kStageBlocks * 256;
+    const size_t end = (size_t)n * 18;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < end; i += kStride * kAhead) {
+        uint4 v[kAhead];
+        #pragma unroll
+        for (int j = 0; j < kAhead; ++j) if (i + j * kStride < end) v[j] = *chunk(kv.host, i + j * kStride);
+        #pragma unroll
+        for (int j = 0; j < kAhead; ++j) if (i + j * kStride < end) *chunk(kv.stage, i + j * kStride) = v[j];
     }
 }
 
