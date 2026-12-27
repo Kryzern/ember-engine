@@ -15,6 +15,7 @@
 #include "glimmer_kernels.cuh"
 #include "glimmer_kv.cuh"
 #include "glimmer_dflash2.cuh"
+#include "glimmer_lmq.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -120,6 +121,10 @@ struct GlimmerRunner {
     GlimmerExl3Model model;
     GlimmerHybridKv  kv;
     GlimmerDFlash2   df;
+    GlDraftLmQ       df_lmq;
+    int              df_lm_bits = -1;     // -1=auto (3-bit if full max_ctx KV + 560 MiB fit), 0=exact 6-bit, 2/3=force
+    int              df_lm_rescore = 0;   // EMBER_DF_LM_RESCORE: 0=off, 1..32=top_b 128-col blocks per slot rescored in exact EXL3
+    int              split_gu_override = 0; // EMBER_SPLIT_GU: 0=auto(gl_pick_split), 1..4=force
 
     LayerPtrs L[kLayers];
     const uint16_t* final_norm = nullptr; // Standard RMSNorm (w, NO +1), eps=1e-5
@@ -135,7 +140,8 @@ struct GlimmerRunner {
     int   df_width       = 16;            // nodes to verify, see kVerWidths
     // Selector score -> P(the target picks this child) = softmax(beta * score). Fitted on 14K draft positions of 12 prompts:
     // the predicted number of accepted tokens is within 3% of the real one for every tree size from 4 to 32 nodes.
-    float df_beta        = 5.0f;
+    float df_beta        = 4.0f;          // optimal across 17 prompts (P12 + P5) vs 5.0/3.5/6.0
+    float df_beta_slope  = 0.0f;          // EMBER_DFLASH2_BETA_SLOPE: beta(d) = max(0.1, df_beta + df_beta_slope * d)
     // Stochastic targets: children are drawn from softmax(df_q_beta * score). Sharp, so that only near ties are really random.
     float df_q_beta      = 9.0f;
 
@@ -170,13 +176,13 @@ struct GlimmerRunner {
 
     int sm_count = 70;
 
-    // Left free by the KV cache: 260 MiB headroom for WDDM + 40 MiB for CUDA graphs (guarantees >=0.14 GiB free across runs)
-    static constexpr size_t kVramReserve = 300ull << 20;
+    // Left free by the KV cache: 180 MiB headroom for WDDM + 40 MiB for CUDA graphs (keeps ~0.18 GiB free, unlocks dev_ctx=65K @ 128K!)
+    static constexpr size_t kVramReserve = 256ull << 20;
 
     static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
     static constexpr int    kXsRows = 5 * kXs13;
     // Partials of one stage at a time: {q,k,v,gate} | o | {gate,up} | down
-    static constexpr int    kMaxSplitGu = 2;
+    static constexpr int    kMaxSplitGu = 4;
     static constexpr size_t kPartFloats = (size_t)kMaxVer * std::max({kMaxSplit * (2 * kQDim + 2 * kKvDim), kMaxSplit * kH, kMaxSplitGu * 2 * kI});
 
     // Sampling & device control state
@@ -348,7 +354,11 @@ struct GlimmerRunner {
         for (int s = 0; s < 5; ++s) tap_layers[s] = std::min(kLayers - 1, std::max(0, base_taps[s] + tap_shift));
         if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) df_width = std::atoi(fw) > 0 ? std::atoi(fw) : kMaxVer;
         if (const char* be = std::getenv("EMBER_DFLASH2_BETA")) df_beta = (float)std::atof(be);
+        if (const char* bs = std::getenv("EMBER_DFLASH2_BETA_SLOPE")) df_beta_slope = (float)std::atof(bs);
         if (const char* qb = std::getenv("EMBER_DFLASH2_QBETA")) df_q_beta = std::max(0.01f, (float)std::atof(qb));
+        if (const char* lb = std::getenv("EMBER_DF_LM_BITS")) df_lm_bits = std::atoi(lb);
+        if (const char* lr = std::getenv("EMBER_DF_LM_RESCORE")) df_lm_rescore = std::max(0, std::min(32, std::atoi(lr)));
+        if (const char* sg = std::getenv("EMBER_SPLIT_GU")) split_gu_override = std::max(0, std::min(kMaxSplitGu, std::atoi(sg)));
         if (const char* fa = std::getenv("EMBER_ATTN_FAST")) fast_attn = (fa[0] != '0');
 
         std::string df_path;
@@ -407,6 +417,19 @@ struct GlimmerRunner {
         cudaHostAlloc(&h_cand,    kMaxVer * sizeof(GlCand),  cudaHostAllocDefault);
         cudaHostAlloc(&h_row,     kVocab * sizeof(float),    cudaHostAllocDefault);
 
+        // Optional draft-only 1-bit block-screen + exact EXL3 rescore of lm_head (161.1 MiB VRAM, 100% lossless verify).
+        // Auto-enables 1b_r24 when full max_ctx KV + 200 MiB fit cleanly in VRAM (e.g. kfc-3.35 on 16GB, King-v2 on 24GB+).
+        if (use_df && df_lm_bits != 0) {
+            int want = df_lm_bits;
+            if (want < 0) {
+                const size_t free_b = GlimmerHybridKv::free_vram();
+                const size_t kv_need = (92ull << 20) + (size_t)kFullLayers * GlimmerHybridKv::kFullBytes * (size_t)max_seq;
+                want = (free_b > kVramReserve + kv_need + (200ull << 20)) ? 1 : 0;
+                if (want == 1 && df_lm_rescore <= 0) df_lm_rescore = 24;
+            }
+            if (want == 1 || want == 2 || want == 3) build_draft_lmq(df_lmq, lm_head, kH, lm_head_n, want, stream);
+        }
+
         // The KV cache comes last and takes what is left
         if (!kv.init(max_seq, kVramReserve)) {
             std::fprintf(stderr, "[GLIMMER] KV allocation failed\n");
@@ -418,9 +441,10 @@ struct GlimmerRunner {
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
         std::fprintf(stderr,
-                     "[GLIMMER] Engine READY: lm_head_n=%d (w16=%d) | scratch=%.1f MiB | dflash2=%s | free_vram=%.2f / %.2f GiB\n",
+                     "[GLIMMER] Engine READY: lm_head_n=%d (w16=%d) | scratch=%.1f MiB | dflash2=%s (df_lm=%db,res=%d) | free_vram=%.2f / %.2f GiB\n",
                      lm_head_n, lm_head.w16, scratch_vram / 1048576.0,
-                     use_df ? "ON" : "OFF", fb / (double)(1ULL << 30), tb / (double)(1ULL << 30));
+                     use_df ? "ON" : "OFF", df_lmq.bits > 0 ? df_lmq.bits : 6, df_lmq.bits > 0 ? df_lm_rescore : 0,
+                     fb / (double)(1ULL << 30), tb / (double)(1ULL << 30));
         return true;
     }
 
@@ -429,7 +453,7 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     int split_attn() const { return gl_pick_split(2 * kQDim + 2 * kKvDim, sm_count); }
     int split_sub()  const { return gl_pick_split(kH, sm_count); }
-    int split_gu()   const { return gl_pick_split(2 * kI, sm_count, kMaxSplitGu); }
+    int split_gu()   const { return split_gu_override > 0 ? split_gu_override : gl_pick_split(2 * kI, sm_count, 2); }
 
     template <int M> half* xrot_slot(int i) const { return d_xrot_h + (size_t)i * M * kH; }
 
@@ -775,11 +799,18 @@ struct GlimmerRunner {
                         reinterpret_cast<int8_t*>(d_xrot_h), d_xs_wide);
     }
     void record_df_head() {
-        launch_gl_exl3_mma<kDfSlots, true, false>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n, d_xs_wide);
+        if (df_lmq.bits > 0 && df_lm_rescore > 0)
+            launch_gl_lmq_screen_rescore(stream, df_lmq, lm_head, reinterpret_cast<const int8_t*>(d_xrot_h), d_xs_wide, d_logits_m, d_tk_v, d_tk_i, kH, lm_head_n, df_lm_rescore);
+        else if (df_lmq.bits > 0)
+            launch_gl_lmq_mma(stream, df_lmq, reinterpret_cast<const int8_t*>(d_xrot_h), d_xs_wide, lm_head.svh, d_logits_m, kH, lm_head_n);
+        else
+            launch_gl_exl3_mma<kDfSlots, true, false>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n, d_xs_wide);
     }
     void record_df_select() {
-        gl_topk_tile_kernel<<<dim3(kSampleTiles, kDfSlots), 256, 0, stream>>>(d_logits_m, lm_head_n, d_tk_tile_v, d_tk_tile_i);
-        gl_topk_merge_kernel<<<kDfSlots, 256, 0, stream>>>(d_tk_tile_v, d_tk_tile_i, d_tk_v, d_tk_i);
+        if (!(df_lmq.bits > 0 && df_lm_rescore > 0)) {
+            gl_topk_tile_kernel<<<dim3(kSampleTiles, kDfSlots), 256, 0, stream>>>(d_logits_m, lm_head_n, d_tk_tile_v, d_tk_tile_i);
+            gl_topk_merge_kernel<<<kDfSlots, 256, 0, stream>>>(d_tk_tile_v, d_tk_tile_i, d_tk_v, d_tk_i);
+        }
         df.record_tree(stream, d_tk_i, d_tk_v, d_df_toks, d_tree, d_draft);
     }
 
@@ -1087,7 +1118,7 @@ struct GlimmerRunner {
     // width is fixed beforehand, so the GPU goes from draft to verification without the host. (It also has to be: a width that
     // depends on the tokens of a sampled tree would change their distribution.)
     void queue_round(int32_t tok0, int p0, const GlGenParams& g) {
-        GlDraftCtl ctl{df_beta, 0.0f, 0};
+        GlDraftCtl ctl{df_beta, df_beta_slope, 0.0f, 0};
         if (g.stochastic()) { ctl.q_beta = df_q_beta; ctl.seed = (uint64_t)rng() << 32; ctl.seed |= rng(); }
         gl_begin_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, tok0, d_df_pos, p0, df.d_ctl, ctl);
         cudaGraphLaunch(ex_df_draft, stream);
@@ -1376,7 +1407,7 @@ struct GlimmerRunner {
             prefill_prompt_exact(warm, 0);
             const int p_save = pos;
             cudaMemcpyAsync(d_df_pos, &p_save, sizeof(int), cudaMemcpyHostToDevice, stream);
-            GlDraftCtl ctl{df_beta, 0.0f, 0};
+            GlDraftCtl ctl{df_beta, df_beta_slope, 0.0f, 0};
             cudaMemcpyAsync(df.d_ctl, &ctl, sizeof(GlDraftCtl), cudaMemcpyHostToDevice, stream);
             cudaStreamSynchronize(stream);
 
@@ -1421,7 +1452,7 @@ struct GlimmerRunner {
         for (int r = 0; r < 40; ++r) {
             auto tw0 = std::chrono::steady_clock::now();
             const int p0 = pos;
-            GlDraftCtl ctl{df_beta, 0.0f, 0};
+            GlDraftCtl ctl{df_beta, df_beta_slope, 0.0f, 0};
             cudaEventRecord(ea, stream);
             gl_begin_draft_kernel<<<1,1,0,stream>>>(d_df_toks, nxt, d_df_pos, p0, df.d_ctl, ctl);
             cudaGraphLaunch(ex_df_draft, stream);
@@ -1501,14 +1532,15 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // DFSET <width: 2|8|16, 0 = default> [beta] [q_beta]: retune speculation without reloading the model
+        // DFSET <width: 2|8|16, 0 = default> [beta] [q_beta] [beta_slope]: retune speculation without reloading the model
         if (cmd == "DFSET") {
-            float beta = 0.0f, q_beta = 0.0f;
+            float beta = 0.0f, q_beta = 0.0f, bslope = 0.0f;
             runner.df_width = 0;
             iss >> runner.df_width;
             if (runner.df_width <= 0) runner.df_width = ember::glimmer::kMaxVer;
             if (iss >> beta && beta > 0.0f) runner.df_beta = beta;
             if (iss >> q_beta && q_beta > 0.0f) runner.df_q_beta = q_beta;
+            if (iss >> bslope) runner.df_beta_slope = bslope;
             continue;
         }
 

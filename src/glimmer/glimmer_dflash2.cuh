@@ -75,49 +75,59 @@ __device__ __forceinline__ uint32_t gl_df_i4x2_half2(uint32_t v) {
 
 // y[16, N] = W[N, K] @ x[16, K], x in gl_store_xrot layout. Weights are read once for all 16 rows.
 // Grid: N / 16, 512 threads; each of the 16 warps owns 1/16 of the K-tile pairs.
-template <bool Q4>
-__global__ __launch_bounds__(512)
+template <bool Q4, int WARPS = 16>
+__global__ __launch_bounds__(WARPS * 32, Q4 ? (512 / (WARPS * 32) > 3 ? 3 : 512 / (WARPS * 32)) : 1)
 void gl_df_q8_mma_kernel(DfQ8 W, const half* __restrict__ xh, float* __restrict__ y) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tid4 = lane & 3;
-    const int pairs = W.K >> 5, per = (pairs + 15) / 16;
+    const int pairs = W.K >> 5, per = (pairs + WARPS - 1) / WARPS;
     const int p0 = warp * per, p1 = min(p0 + per, pairs);
-    // Per lane and pair of K tiles: 2 x 8 bytes (INT8) or 2 x 8 nibbles (INT4)
     constexpr int kStep = Q4 ? 32 : 64;
     const uint2* w = static_cast<const uint2*>(W.w) + ((size_t)blockIdx.x * pairs + p0) * kStep + lane;
     const uint4* x = reinterpret_cast<const uint4*>(xh + (size_t)group * W.K + p0 * 32) + tid4;
-    const size_t x_hi = (size_t)W.K;  // 8 rows of K halves, in uint4
+    const size_t x_hi = (size_t)W.K;
     float d[2][4] = {};
-    #pragma unroll 4
-    for (int p = p0; p < p1; ++p, w += kStep, x += 4) {
-        uint2 wt[2];
-        wt[0] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w));
-        if constexpr (!Q4) wt[1] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w + 32));
-        const uint4 xt[2] = {__ldg(x), __ldg(x + x_hi)};
-        #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            uint32_t a0, a1, a2, a3;
-            if constexpr (Q4) {
-                const uint32_t n = t ? wt[0].y : wt[0].x;
-                a0 = gl_df_i4x2_half2(n);       a1 = gl_df_i4x2_half2(n >> 8);
-                a2 = gl_df_i4x2_half2(n >> 16); a3 = gl_df_i4x2_half2(n >> 24);
-            } else {
-                a0 = gl_df_i8x2_half2(wt[t].x, 0x4140u); a1 = gl_df_i8x2_half2(wt[t].x, 0x4342u);
-                a2 = gl_df_i8x2_half2(wt[t].y, 0x4140u); a3 = gl_df_i8x2_half2(wt[t].y, 0x4342u);
+    if (p0 < p1) {
+        uint2 wt_cur[2], wt_nxt[2];
+        uint4 xt_cur[2], xt_nxt[2];
+        wt_cur[0] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w));
+        if constexpr (!Q4) wt_cur[1] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w + 32));
+        xt_cur[0] = __ldg(x); xt_cur[1] = __ldg(x + x_hi);
+        #pragma unroll 1
+        for (int p = p0; p < p1; ++p) {
+            if (p + 1 < p1) {
+                w += kStep; x += 4;
+                wt_nxt[0] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w));
+                if constexpr (!Q4) wt_nxt[1] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w + 32));
+                xt_nxt[0] = __ldg(x); xt_nxt[1] = __ldg(x + x_hi);
             }
             #pragma unroll
-            for (int q = 0; q < 2; ++q)
-                gl_mma_m16n8k16_f16(d[q][0], d[q][1], d[q][2], d[q][3], a0, a1, a2, a3,
-                                    t ? xt[q].z : xt[q].x, t ? xt[q].w : xt[q].y);
+            for (int t = 0; t < 2; ++t) {
+                uint32_t a0, a1, a2, a3;
+                if constexpr (Q4) {
+                    const uint32_t n = t ? wt_cur[0].y : wt_cur[0].x;
+                    a0 = gl_df_i4x2_half2(n);       a1 = gl_df_i4x2_half2(n >> 8);
+                    a2 = gl_df_i4x2_half2(n >> 16); a3 = gl_df_i4x2_half2(n >> 24);
+                } else {
+                    a0 = gl_df_i8x2_half2(wt_cur[t].x, 0x4140u); a1 = gl_df_i8x2_half2(wt_cur[t].x, 0x4342u);
+                    a2 = gl_df_i8x2_half2(wt_cur[t].y, 0x4140u); a3 = gl_df_i8x2_half2(wt_cur[t].y, 0x4342u);
+                }
+                #pragma unroll
+                for (int q = 0; q < 2; ++q)
+                    gl_mma_m16n8k16_f16(d[q][0], d[q][1], d[q][2], d[q][3], a0, a1, a2, a3,
+                                        t ? xt_cur[q].z : xt_cur[q].x, t ? xt_cur[q].w : xt_cur[q].y);
+            }
+            wt_cur[0] = wt_nxt[0]; if constexpr (!Q4) wt_cur[1] = wt_nxt[1];
+            xt_cur[0] = xt_nxt[0]; xt_cur[1] = xt_nxt[1];
         }
     }
-    __shared__ float4 part[2][16][32];
+    __shared__ float4 part[2][WARPS][32];
     #pragma unroll
     for (int q = 0; q < 2; ++q) part[q][warp][lane] = make_float4(d[q][0], d[q][1], d[q][2], d[q][3]);
     __syncthreads();
     if (warp < 2) {
         float4 a = part[warp][0][lane];
         #pragma unroll
-        for (int i = 1; i < 16; ++i) {
+        for (int i = 1; i < WARPS; ++i) {
             const float4 b = part[warp][i][lane];
             a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
         }
@@ -662,8 +672,9 @@ __global__ void gl_df_gather_kernel(
 
 // Parameters of the next draft
 struct GlDraftCtl {
-    float    beta;    // selector score -> probability that the target continues with this candidate = softmax(beta * score)
-    float    q_beta;  // > 0: children are sampled from softmax(q_beta * score); 0: the best ones are taken (greedy target)
+    float    beta;       // selector score -> probability that the target continues with this candidate = softmax(beta * score)
+    float    beta_slope; // optional per-depth linear shift: beta(d) = max(0.1, beta + beta_slope * d)
+    float    q_beta;     // > 0: children are sampled from softmax(q_beta * score); 0: the best ones are taken (greedy target)
     uint64_t seed;
 };
 // What the host needs to know about a draft, read back in one copy
@@ -706,7 +717,7 @@ void gl_df_tree_kernel(
     __shared__ float   qw[N][kDfTop], opt[N]; // sampled trees: weights of the children not drawn yet, value of the next one
     __shared__ uint8_t anc[N][kTreeDepth];
     const int tid = threadIdx.x, c = tid >> 5, lane = tid & 31;
-    const float beta = ctl->beta, q_beta = ctl->q_beta;
+    const float beta = ctl->beta, beta_slope = ctl->beta_slope, q_beta = ctl->q_beta;
     const bool  sampled = q_beta > 0.0f;
     if (tid == 0) { depth[0] = 0; row_of[0] = -1; np[0] = 1.0f; out->toks[0] = toks[0]; out->prob[0] = 1.0f; out->pick[0] = 0; }
     if (tid < kDfSlots * kDfTop) out->cand[tid / kDfTop][tid % kDfTop] = cand[tid];
@@ -745,13 +756,14 @@ void gl_df_tree_kernel(
             }
             __syncthreads();
             if (tid < kDfTop) {
+                const float bd = fmaxf(0.1f, beta + beta_slope * (float)d);
                 int b = 0;
                 #pragma unroll
                 for (int i = 1; i < kDfTop; ++i) if (score[i] > score[b]) b = i;
                 float sum = 0.0f;
                 #pragma unroll
-                for (int i = 0; i < kDfTop; ++i) sum += expf(beta * (score[i] - score[b]));
-                const float pc = expf(beta * (score[tid] - score[b])) / sum;
+                for (int i = 0; i < kDfTop; ++i) sum += expf(bd * (score[i] - score[b]));
+                const float pc = expf(bd * (score[tid] - score[b])) / sum;
                 front[n * kDfTop + tid] = sampled ? pc : (linear && tid != b) ? -1.0f : np[n] * pc;
                 if (sampled) out->q[n][tid] = qw[n][tid] = expf(q_beta * (score[tid] - score[b]));
             }
@@ -854,6 +866,8 @@ struct GlimmerDFlash2 {
     int       sm_count = 70;
 
     int  min_pos      = 0;
+    int  df_split_gu  = 4; // EMBER_DF_SPLIT_GU: 1..4 (4 = 624 CTAs on 70 SMs, -0.14 ms on 5L_block!)
+    int  df_q8_warps  = 8; // EMBER_DF_Q8_WARPS: 4, 8, or 16 (8 = 256t, -0.056ms @ 2K)
     bool is_causal    = false;
     bool softcap_post = true;
     bool linear       = false; // EMBER_DFLASH2_TREE=0: verify the greedy chain instead of the tree
@@ -886,6 +900,8 @@ struct GlimmerDFlash2 {
         softcap_post = !(sp_env && sp_env[0] == '0'); // default true for Muse-Glimmer-1.5!
         const char* tr_env = std::getenv("EMBER_DFLASH2_TREE");
         linear = tr_env && tr_env[0] == '0';
+        if (const char* sg = std::getenv("EMBER_DF_SPLIT_GU")) df_split_gu = std::max(1, std::min(4, std::atoi(sg)));
+        if (const char* qw = std::getenv("EMBER_DF_Q8_WARPS")) df_q8_warps = std::atoi(qw);
 
         std::string sf_path = path_or_dir;
         if (std::filesystem::is_directory(path_or_dir)) {
@@ -1096,7 +1112,7 @@ struct GlimmerDFlash2 {
         return ready;
     }
 
-    static constexpr size_t kDfPart = (size_t)kDfB * std::max({kMaxSplit * (kDfQDim + 2 * kDfKvDim), kMaxSplit * kDfH, 2 * 2 * kDfI,
+    static constexpr size_t kDfPart = (size_t)kDfB * std::max({kMaxSplit * (kDfQDim + 2 * kDfKvDim), kMaxSplit * kDfH, 4 * 2 * kDfI,
                                                                kMaxSplit * 2 * kDfLayers * kDfKvDim});
 
     static constexpr size_t scratch_floats() { // upper bound of what bind_scratch() takes, including alignment
@@ -1136,7 +1152,13 @@ struct GlimmerDFlash2 {
 
     template <bool Q4>
     void q8_mul(cudaStream_t st, const DfQ8& W, float* out) {
-        gl_df_q8_mma_kernel<Q4><<<W.N / 16, 512, 0, st>>>(W, xh, out);
+        if constexpr (Q4) {
+            if (df_q8_warps == 4)      gl_df_q8_mma_kernel<true, 4><<<W.N / 16, 128, 0, st>>>(W, xh, out);
+            else if (df_q8_warps == 8) gl_df_q8_mma_kernel<true, 8><<<W.N / 16, 256, 0, st>>>(W, xh, out);
+            else                       gl_df_q8_mma_kernel<true, 16><<<W.N / 16, 512, 0, st>>>(W, xh, out);
+        } else {
+            gl_df_q8_mma_kernel<false, 16><<<W.N / 16, 512, 0, st>>>(W, xh, out);
+        }
     }
 
     // Inject up to M committed context tokens into all 5 layers' KV rings; token m has the target taps [row_map[m], 5 * 6656].
@@ -1226,7 +1248,7 @@ struct GlimmerDFlash2 {
     void record_block(cudaStream_t st, const uint16_t* embd_mapped, const int32_t* toks, const int32_t* d_pos,
                       const half* head_suh, int8_t* head_xq, float* head_xs) {
         constexpr int B = kDfB;
-        const int sq = gl_pick_split(kDfQDim + 2 * kDfKvDim, sm_count), sg = gl_pick_split(2 * kDfI, sm_count, 2),
+        const int sq = gl_pick_split(kDfQDim + 2 * kDfKvDim, sm_count), sg = df_split_gu > 0 ? df_split_gu : gl_pick_split(2 * kDfI, sm_count, 2),
                   sh = gl_pick_split(kDfH, sm_count), sd = std::max(sh, 3); // 3 splits of down_proj's K fit kDfRotBuf
         float* pk = part + (size_t)sq * B * kDfQDim;
         float* pv = pk + (size_t)sq * B * kDfKvDim;

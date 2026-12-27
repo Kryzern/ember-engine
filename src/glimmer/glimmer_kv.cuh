@@ -105,7 +105,11 @@ struct GlimmerHybridKv {
             if (ok) {
                 cudaMemset(d_full, 0, dev_bytes);
                 if (stage_bytes) cudaMemset(d_stage, 0, stage_bytes);
-                if (forced || dev_ctx <= kDevMin || free_vram() >= reserve) break;
+                cudaDeviceSynchronize();
+                const size_t after = free_vram();
+                if (forced || dev_ctx <= kDevMin || after >= reserve) break;
+                std::fprintf(stderr, "[GLIMMER-KV] dev_ctx=%d left %.0f MiB (< %.0f MiB reserve), stepping down...\n",
+                             dev_ctx, after / 1048576.0, reserve / 1048576.0);
             } else if (forced || dev_ctx <= kDevMin) { free_all(); return false; }
             if (d_full)  { cudaFree(d_full);  d_full  = nullptr; }
             if (d_stage) { cudaFree(d_stage); d_stage = nullptr; }
@@ -393,6 +397,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     __shared__ __align__(8) uint32_t sv[2][16 * kTcPad]; // [dim >> 3][dim & 7][t][2], two keys per word
 
     __shared__ __align__(16) float ssc[2][FULL ? 16 : 1][8]; // {ks[4], vs[4]} per key
+    __shared__ float s_qs[Q8 ? 8 : 1][Q8 ? 8 : 1][4][2]; // Q8 scale per [warp][grp][g][r]: frees 8 regs/thread!
     __shared__ uint32_t s_leads;
     __shared__ int      s_lead[8];
     if constexpr (TREE) {
@@ -403,7 +408,6 @@ void gl_attn_tc_kernel(GlAttnTc a) {
 
     uint32_t q[8][Q8 ? 2 : 4];                // Q8: q[group * 2 + {k 0-15, k 16-31}][{0, 1}]
     uint32_t ql[PRECISE ? 8 : 1][PRECISE ? 4 : 1];
-    float qs[Q8 ? 4 : 1][2];                  // Q8: scale per 32 dims of heads g, g + 8
     if (active) {
         const float* qa = a.q + (size_t)row * kQDim + (kh * 16 + grp) * kHeadDim + t4 * 2;
         if constexpr (Q8) {
@@ -419,7 +423,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
                     float mx = fmaxf(gl_amax4(u), gl_amax4(w));
                     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
                     mx = fmaxf(fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2)), 1e-12f);
-                    qs[g][r] = mx * (kScale / 127.0f);
+                    if (t4 == 0) s_qs[warp][grp][g][r] = mx * (kScale / 127.0f);
                     const float iq = 127.0f / mx;
                     uint32_t pu = 0u, pw = 0u;
                     #pragma unroll
@@ -448,44 +452,47 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     // Each lane carries 8 dims of one key: lanes 0-15 key 2 * warp, lanes 16-31 key 2 * warp + 1.
     const int word = lane & 15, ki = warp * 2 + (lane >> 4);
     struct Raw { uint4 k, v; };
-    auto load = [&](int tile, int lead) { // lead < 0: committed keys only
-        Raw r;
-        uint4 &rk = r.k, &rv = r.v;
+    struct RawF { uint32_t kx, ky, vx, vy; };
+    using RawT = std::conditional_t<FULL, RawF, Raw>;
+    auto load = [&](int tile, int lead) -> RawT { // lead < 0: committed keys only
         int p = tile * 16 + ki;
         if constexpr (TREE) {
             if (lead >= 0 && p >= base) p = base + (p - base <= a.tree->depth[lead] ? a.tree->anc[lead][p - base] : 0); // else masked
         }
         if constexpr (FULL) {
+            RawF r;
             const size_t at = (size_t)p * kKvHeads + kh;
             const GlFullKv::Side& kv = a.full.at(p);
-            rk.x = gl_ldg_ef_u32(kv.kq + at * 16 + word);
-            rv.x = gl_ldg_ef_u32(kv.vq + at * 16 + word);
-            rk.y = __ldg(reinterpret_cast<const uint16_t*>(kv.ks) + at * 4 + (word >> 2));
-            rv.y = __ldg(reinterpret_cast<const uint16_t*>(kv.vs) + at * 4 + (word >> 2));
+            r.kx = gl_ldg_ef_u32(kv.kq + at * 16 + word);
+            r.vx = gl_ldg_ef_u32(kv.vq + at * 16 + word);
+            r.ky = __ldg(reinterpret_cast<const uint16_t*>(kv.ks) + at * 4 + (word >> 2));
+            r.vy = __ldg(reinterpret_cast<const uint16_t*>(kv.vs) + at * 4 + (word >> 2));
+            return r;
         } else {
+            Raw r;
             const size_t at = ((size_t)(p % kSwaRing) * kKvHeads + kh) * kHeadDim + word * 8;
-            rk = __ldg(reinterpret_cast<const uint4*>(a.swa_k + at));
-            rv = __ldg(reinterpret_cast<const uint4*>(a.swa_v + at));
+            r.k = __ldg(reinterpret_cast<const uint4*>(a.swa_k + at));
+            r.v = __ldg(reinterpret_cast<const uint4*>(a.swa_v + at));
+            return r;
         }
-        return r;
     };
-    auto unpack = [&](const uint4& r, uint32_t (&h)[4]) {
+    auto unpack = [&](uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t (&h)[4]) {
         if constexpr (FULL) {
-            const uint16_t sb = (uint16_t)r.y;
+            const uint16_t sb = (uint16_t)y;
             const float    sc = PRECISE ? 1.0f : __half2float(*reinterpret_cast<const half*>(&sb));
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                h[j] = gl_h2((float)((int)((r.x >> (j * 8)) & 15u) - 8) * sc, (float)((int)((r.x >> (j * 8 + 4)) & 15u) - 8) * sc);
+                h[j] = gl_h2((float)((int)((x >> (j * 8)) & 15u) - 8) * sc, (float)((int)((x >> (j * 8 + 4)) & 15u) - 8) * sc);
             }
         } else {
-            h[0] = r.x; h[1] = r.y; h[2] = r.z; h[3] = r.w;
+            h[0] = x; h[1] = y; h[2] = z; h[3] = w;
         }
     };
-    auto park = [&](int buf, const Raw& r) {
+    auto park = [&](int buf, const RawT& r) {
         uint32_t h[4];
         if constexpr (FULL) {
             if ((word & 3) == 0) {
-                const uint16_t ks = (uint16_t)r.k.y, vs = (uint16_t)r.v.y;
+                const uint16_t ks = (uint16_t)r.ky, vs = (uint16_t)r.vy;
                 ssc[buf][ki][word >> 2]       = __half2float(*reinterpret_cast<const half*>(&ks));
                 ssc[buf][ki][(word >> 2) + 4] = __half2float(*reinterpret_cast<const half*>(&vs));
             }
@@ -495,17 +502,19 @@ void gl_attn_tc_kernel(GlAttnTc a) {
             uint32_t* pk = sk[buf] + ((ki >> 3) * 4 + (word >> 2)) * kTcPad + (ki & 7) * 8 + (word & 1) * 4 + ((word >> 1) & 1);
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const uint32_t n = r.k.x >> (j * 16); // 4 nibbles -> 4 signed bytes (value - 8)
+                const uint32_t n = r.kx >> (j * 16); // 4 nibbles -> 4 signed bytes (value - 8)
                 const uint32_t b = (n & 0xfu) | ((n & 0xf0u) << 4) | ((n & 0xf00u) << 8) | ((n & 0xf000u) << 12);
                 pk[j * 2] = ((b | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
             }
         } else {
-            unpack(r.k, h);
+            if constexpr (FULL) unpack(r.kx, r.ky, 0u, 0u, h);
+            else                unpack(r.k.x, r.k.y, r.k.z, r.k.w, h);
             uint32_t* pk = sk[buf] + ((ki >> 3) * 8 + (word >> 1)) * kTcPad + (ki & 7) * 8 + (word & 1);
             #pragma unroll
             for (int j = 0; j < 4; ++j) pk[j * 2] = h[j];
         }
-        unpack(r.v, h);
+        if constexpr (FULL) unpack(r.vx, r.vy, 0u, 0u, h);
+        else                unpack(r.v.x, r.v.y, r.v.z, r.v.w, h);
         // Trade half of the dims with the lane that holds the other key of the pair, then store {even key, odd key} words.
         const bool odd = lane >= 16;
         uint32_t* pv = sv[buf] + word * kTcPad + (odd ? 32 : 0) + (warp & 3) * 2 + (warp >> 2);
@@ -519,62 +528,26 @@ void gl_attn_tc_kernel(GlAttnTc a) {
         }
     };
 
-    // Work items of this split: every a.splits-th tile from first / 16 on. In decode a tile that holds keys of this pass is
-    // one item per version (at most one such tile per split: they are neighbours).
-    struct Item { int tile, lead; };
-    const int tile_end = last >> 4;
-    auto from_tile = [&](int t) -> Item {
-        if constexpr (TREE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(s_leads) - 1}; }
-        return {t, -1};
-    };
-    auto after = [&](const Item& i) -> Item {
-        if constexpr (TREE) {
-            if (i.lead >= 0) {
-                const uint32_t rest = s_leads & (0xfffffffeu << (i.lead - row0));
-                if (rest) return {i.tile, row0 + __ffs(rest) - 1};
-            }
-        }
-        return from_tile(i.tile + a.splits);
-    };
-    int t0 = first >> 4;
-    t0 += (split - t0 % a.splits + a.splits) % a.splits;
-    int buf = 0;
-    Item item[kAhead + 1]; // [0] is multiplied while [1..] are in flight
-    Raw  ahead[kAhead];
-    item[0] = from_tile(t0);
-    #pragma unroll
-    for (int i = 0; i < kAhead; ++i) item[i + 1] = after(item[i]);
-    #pragma unroll
-    for (int i = 0; i < kAhead; ++i) if (item[i].tile <= tile_end) ahead[i] = load(item[i].tile, item[i].lead);
-    if (item[0].tile <= tile_end) park(0, ahead[0]);
-    for (; item[0].tile <= tile_end; buf ^= 1) {
-        const int  tile = item[0].tile;
-        const bool mine = active && (item[0].lead < 0 || !TREE || item[0].lead == s_lead[warp]), more = item[1].tile <= tile_end;
-        #pragma unroll
-        for (int i = 0; i + 1 < kAhead; ++i) ahead[i] = ahead[i + 1];
-        if (item[kAhead].tile <= tile_end) ahead[kAhead - 1] = load(item[kAhead].tile, item[kAhead].lead);
-        #pragma unroll
-        for (int i = 0; i < kAhead; ++i) item[i] = item[i + 1];
-        item[kAhead] = after(item[kAhead]);
-        __syncthreads();
-        if (mine) {
-            float s[2][4] = {};
-            const uint32_t* pk = sk[buf] + lane * 2;
-            if constexpr (Q8) {
+    auto consume = [&](int buf, int tile, bool check_mask) {
+        float s[2][4] = {};
+        const uint32_t* pk = sk[buf] + lane * 2;
+        if constexpr (Q8) {
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const float4 c0 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2]);
+                const float4 c1 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2 + 1]);
+                const float ks0[4] = {c0.x, c0.y, c0.z, c0.w}, ks1[4] = {c1.x, c1.y, c1.z, c1.w};
                 #pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    const float4 c0 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2]), c1 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2 + 1]);
-                    const float ks0[4] = {c0.x, c0.y, c0.z, c0.w}, ks1[4] = {c1.x, c1.y, c1.z, c1.w};
-                    #pragma unroll
-                    for (int g = 0; g < 4; ++g) {
-                        const uint2 b = *reinterpret_cast<const uint2*>(pk + (n * 4 + g) * kTcPad);
-                        int d[4] = {};
-                        gl_mma_m16n8k32_s8(d, q[g * 2][0], q[g * 2][1], q[g * 2 + 1][0], q[g * 2 + 1][1], b.x, b.y);
-                        s[n][0] += (float)d[0] * qs[g][0] * ks0[g]; s[n][1] += (float)d[1] * qs[g][0] * ks1[g];
-                        s[n][2] += (float)d[2] * qs[g][1] * ks0[g]; s[n][3] += (float)d[3] * qs[g][1] * ks1[g];
-                    }
+                for (int g = 0; g < 4; ++g) {
+                    const uint2 b = *reinterpret_cast<const uint2*>(pk + (n * 4 + g) * kTcPad);
+                    int d[4] = {};
+                    gl_mma_m16n8k32_s8(d, q[g * 2][0], q[g * 2][1], q[g * 2 + 1][0], q[g * 2 + 1][1], b.x, b.y);
+                    const float qs0 = s_qs[warp][grp][g][0], qs1 = s_qs[warp][grp][g][1];
+                    s[n][0] += (float)d[0] * qs0 * ks0[g]; s[n][1] += (float)d[1] * qs0 * ks1[g];
+                    s[n][2] += (float)d[2] * qs1 * ks0[g]; s[n][3] += (float)d[3] * qs1 * ks1[g];
                 }
-            } else
+            }
+        } else {
             #pragma unroll
             for (int n = 0; n < 2; ++n) {
                 #pragma unroll
@@ -591,6 +564,8 @@ void gl_attn_tc_kernel(GlAttnTc a) {
                     s[n][0] += d[0] * c0; s[n][1] += d[1] * c1; s[n][2] += d[2] * c0; s[n][3] += d[3] * c1;
                 }
             }
+        }
+        if (check_mask) {
             const int p0 = tile * 16;
             if (p0 + 15 > qp || (!FULL && p0 <= qp - kWindow)) {
                 #pragma unroll
@@ -602,49 +577,136 @@ void gl_attn_tc_kernel(GlAttnTc a) {
                     }
                 }
             }
-            float m0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
-            float m1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+        }
+        float m0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
+        float m1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+        #pragma unroll
+        for (int x = 1; x <= 2; x <<= 1) {
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, x));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, x));
+        }
+        if (__any_sync(0xffffffffu, m0 > mx0 || m1 > mx1)) {
+            const float f0 = m0 > mx0 ? expf(mx0 - m0) : 1.0f, f1 = m1 > mx1 ? expf(mx1 - m1) : 1.0f;
             #pragma unroll
-            for (int x = 1; x <= 2; x <<= 1) {
-                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, x));
-                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, x));
-            }
-            if (__any_sync(0xffffffffu, m0 > mx0 || m1 > mx1)) {
-                const float f0 = m0 > mx0 ? expf(mx0 - m0) : 1.0f, f1 = m1 > mx1 ? expf(mx1 - m1) : 1.0f;
-                #pragma unroll
-                for (int n = 0; n < 16; ++n) { o[n][0] *= f0; o[n][1] *= f0; o[n][2] *= f1; o[n][3] *= f1; }
-                l0 *= f0; l1 *= f1;
-                mx0 = fmaxf(mx0, m0); mx1 = fmaxf(mx1, m1);
-            }
-            float e[2][4];
+            for (int n = 0; n < 16; ++n) { o[n][0] *= f0; o[n][1] *= f0; o[n][2] *= f1; o[n][3] *= f1; }
+            l0 *= f0; l1 *= f1;
+            mx0 = fmaxf(mx0, m0); mx1 = fmaxf(mx1, m1);
+        }
+        float e[2][4];
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            e[n][0] = expf(s[n][0] - mx0 + kLogP); e[n][1] = expf(s[n][1] - mx0 + kLogP);
+            e[n][2] = expf(s[n][2] - mx1 + kLogP); e[n][3] = expf(s[n][3] - mx1 + kLogP);
+            l0 += e[n][0] + e[n][1]; l1 += e[n][2] + e[n][3];
+        }
+        const uint32_t* pv = sv[buf] + lane * 2;
+        #pragma unroll
+        for (int g = 0; g < kGrp; ++g) {
+            uint32_t pa[kParts][4];
             #pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                e[n][0] = expf(s[n][0] - mx0 + kLogP); e[n][1] = expf(s[n][1] - mx0 + kLogP);
-                e[n][2] = expf(s[n][2] - mx1 + kLogP); e[n][3] = expf(s[n][3] - mx1 + kLogP);
-                l0 += e[n][0] + e[n][1]; l1 += e[n][2] + e[n][3];
+            for (int i = 0; i < 4; ++i) {
+                const int   n = i >> 1, r = (i & 1) * 2, key = n * 8 + t4 * 2;
+                const float c0 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key : 0][4 + g] : 1.0f, c1 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key + 1 : 0][4 + g] : 1.0f;
+                const float x0 = e[n][r] * c0, x1 = e[n][r + 1] * c1;
+                pa[0][i] = gl_h2(x0, x1);
+                if constexpr (PRECISE) pa[kParts - 1][i] = gl_h2_rest(x0, x1, pa[0][i]);
             }
-            const uint32_t* pv = sv[buf] + lane * 2;
             #pragma unroll
-            for (int g = 0; g < kGrp; ++g) {
-                uint32_t pa[kParts][4]; // {row g, row g + 8} x {keys 2t, 2t + 8}
+            for (int n = g * (16 / kGrp); n < (g + 1) * (16 / kGrp); ++n) {
+                const uint2 b = *reinterpret_cast<const uint2*>(pv + n * kTcPad);
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int   n = i >> 1, r = (i & 1) * 2, key = n * 8 + t4 * 2;
-                    const float c0 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key : 0][4 + g] : 1.0f, c1 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key + 1 : 0][4 + g] : 1.0f;
-                    const float x0 = e[n][r] * c0, x1 = e[n][r + 1] * c1;
-                    pa[0][i] = gl_h2(x0, x1);
-                    if constexpr (PRECISE) pa[kParts - 1][i] = gl_h2_rest(x0, x1, pa[0][i]);
-                }
-                #pragma unroll
-                for (int n = g * (16 / kGrp); n < (g + 1) * (16 / kGrp); ++n) {
-                    const uint2 b = *reinterpret_cast<const uint2*>(pv + n * kTcPad);
-                    #pragma unroll
-                    for (int h = 0; h < kParts; ++h)
-                        gl_mma_m16n8k16_f16(o[n][0], o[n][1], o[n][2], o[n][3], pa[h][0], pa[h][1], pa[h][2], pa[h][3], b.x, b.y);
-                }
+                for (int h = 0; h < kParts; ++h)
+                    gl_mma_m16n8k16_f16(o[n][0], o[n][1], o[n][2], o[n][3], pa[h][0], pa[h][1], pa[h][2], pa[h][3], b.x, b.y);
             }
         }
-        if (more) park(buf ^ 1, ahead[0]);
+    };
+
+    const int tile_end = last >> 4;
+    int t0 = first >> 4;
+    t0 += (split - t0 % a.splits + a.splits) % a.splits;
+    int buf = 0;
+
+    if constexpr (!PRECISE) {
+        // Fast split loop: committed fully unmasked tiles run with zero TREE/mask overhead (bit-exact vs unified loop).
+        const int full_start = FULL ? 0 : ((max(0, last - (kWindow - 1)) + 15) >> 4);
+        const int comm_end   = (base >> 4) - 1;
+        int tile = t0;
+        if constexpr (!FULL) {
+            while (tile < full_start && tile <= comm_end) {
+                RawT r = load(tile, -1);
+                park(buf, r);
+                __syncthreads();
+                if (active) consume(buf, tile, true);
+                buf ^= 1;
+                tile += a.splits;
+            }
+        }
+        if (tile <= comm_end) {
+            RawT cur = load(tile, -1);
+            park(buf, cur);
+            for (; tile <= comm_end; tile += a.splits, buf ^= 1) {
+                const bool more = (tile + a.splits <= comm_end);
+                RawT nxt;
+                if (more) nxt = load(tile + a.splits, -1);
+                __syncthreads();
+                if (active) consume(buf, tile, false);
+                if (more) park(buf ^ 1, nxt);
+            }
+        }
+        for (; tile <= tile_end; tile += a.splits) {
+            if constexpr (TREE) {
+                for (uint32_t rest = s_leads; rest; rest &= (rest - 1u)) {
+                    const int lead = row0 + __ffs(rest) - 1;
+                    RawT r = load(tile, lead);
+                    park(buf, r);
+                    __syncthreads();
+                    if (active && lead == s_lead[warp]) consume(buf, tile, true);
+                    buf ^= 1;
+                }
+            } else {
+                RawT r = load(tile, -1);
+                park(buf, r);
+                __syncthreads();
+                if (active) consume(buf, tile, true);
+                buf ^= 1;
+            }
+        }
+    } else {
+        struct Item { int tile, lead; };
+        auto from_tile = [&](int t) -> Item {
+            if constexpr (TREE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(s_leads) - 1}; }
+            return {t, -1};
+        };
+        auto after = [&](const Item& i) -> Item {
+            if constexpr (TREE) {
+                if (i.lead >= 0) {
+                    const uint32_t rest = s_leads & (0xfffffffeu << (i.lead - row0));
+                    if (rest) return {i.tile, row0 + __ffs(rest) - 1};
+                }
+            }
+            return from_tile(i.tile + a.splits);
+        };
+        Item item[kAhead + 1];
+        RawT ahead[kAhead];
+        item[0] = from_tile(t0);
+        #pragma unroll
+        for (int i = 0; i < kAhead; ++i) item[i + 1] = after(item[i]);
+        #pragma unroll
+        for (int i = 0; i < kAhead; ++i) if (item[i].tile <= tile_end) ahead[i] = load(item[i].tile, item[i].lead);
+        if (item[0].tile <= tile_end) park(0, ahead[0]);
+        for (; item[0].tile <= tile_end; buf ^= 1) {
+            const int  tile = item[0].tile;
+            const bool mine = active && (item[0].lead < 0 || !TREE || item[0].lead == s_lead[warp]), more = item[1].tile <= tile_end;
+            #pragma unroll
+            for (int i = 0; i + 1 < kAhead; ++i) ahead[i] = ahead[i + 1];
+            if (item[kAhead].tile <= tile_end) ahead[kAhead - 1] = load(item[kAhead].tile, item[kAhead].lead);
+            #pragma unroll
+            for (int i = 0; i < kAhead; ++i) item[i] = item[i + 1];
+            item[kAhead] = after(item[kAhead]);
+            __syncthreads();
+            if (mine) consume(buf, tile, true);
+            if (more) park(buf ^ 1, ahead[0]);
+        }
     }
     if (!active) return;
     #pragma unroll
