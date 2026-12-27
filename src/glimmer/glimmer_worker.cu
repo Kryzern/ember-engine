@@ -228,7 +228,8 @@ struct GlimmerRunner {
     cudaGraphExec_t ex_df_draft     = nullptr;
     cudaGraphExec_t ex_df_ctx[kNumCtx] = {};    // kCtxWidths
 
-    std::mt19937 rng{42};
+    std::mt19937 rng{std::random_device{}()};
+    bool         fixed_seed = false;
 
     // Host-RAM prefix snapshot for instant Turn 2+ restore
     struct PrefixSnapshot {
@@ -291,6 +292,16 @@ struct GlimmerRunner {
     }
 
     bool init(const std::string& model_dir, int max_ctx) {
+        if (const char* sd = std::getenv("EMBER_SEED")) {
+            rng.seed((uint32_t)std::strtoul(sd, nullptr, 10));
+            fixed_seed = true;
+            std::fprintf(stderr, "[GLIMMER] RNG seed fixed via EMBER_SEED=%s\n", sd);
+        } else {
+            std::random_device rd;
+            const uint64_t ns = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+            std::seed_seq ss{rd(), rd(), rd(), rd(), (uint32_t)ns, (uint32_t)(ns >> 32)};
+            rng.seed(ss);
+        }
         max_seq = (max_ctx + 15) & ~15; // attention reads whole 16-key tiles
         if (!load_glimmer_exl3_model(model_dir, model)) return false;
         cudaStreamCreate(&stream);
