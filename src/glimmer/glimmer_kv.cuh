@@ -29,7 +29,8 @@ namespace ember::glimmer {
 
 constexpr int kSwaRing      = kWindow + kWideM; // slot = pos % kSwaRing; multiple of 16 (Tensor Core key tile)
 constexpr int kAttnSplits   = 8;     // decode, sliding layers: 32 heads * 8 splits = 256 CTAs
-constexpr int kTcSplits     = 32;    // decode, Tensor Core kernel; also the stride of all decode partials
+constexpr int kTcSplits     = 32;    // decode, Tensor Core kernel (global layers); also the stride of all decode partials
+constexpr int kSwaTcSplits  = 16;    // decode, Tensor Core kernel (sliding layers: 128 tiles max -> halves part_o traffic)
 constexpr int kTcMinPos     = 0;     // decode: always use Tensor Core attention (bit-exact across all verify widths)
 constexpr int kWideSplits   = 2;     // wide prefill (Tensor Core kernel): 32 row groups * 2 KV heads * 2 = 128 CTAs
 static_assert(kSwaRing % 16 == 0 && kSwaRing >= kWindow + kWideM);

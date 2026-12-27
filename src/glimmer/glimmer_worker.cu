@@ -529,16 +529,17 @@ struct GlimmerRunner {
             if (ly.is_full) gl_attn_fp32_kernel<true,  kTile><<<grid, 256, 0, stream>>>(a);
             else            gl_attn_fp32_kernel<false, kTile><<<grid, 256, 0, stream>>>(a);
         }
-        if (range >= kMixed) launch_attn_tc(ly, d_q_m, d_part_o, d_part_ml, M, kTcSplits, nullptr);
+        if (range >= kMixed) launch_attn_tc(ly, d_q_m, d_part_o, d_part_ml, M, ly.is_full ? kTcSplits : kSwaTcSplits, nullptr);
     }
 
     // Attention merge * sigmoid(gate) -> o_proj partials
     template <int M>
     void step_gate_rot(const LayerPtrs& ly) {
         const int sp = split_attn();
+        const int asp = range == kNear ? kAttnSplits : (ly.is_full ? kTcSplits : kSwaTcSplits);
         gl_attn_merge_gate_rot_kernel<<<dim3(kHeads, M), 32, 0, stream>>>(
             d_part_o, d_part_ml, d_part + (size_t)sp * M * (kQDim + 2 * kKvDim),
-            ly.attn_gate.svh, ly.o.suh, d_xrot_h, kTcSplits, range == kNear ? kAttnSplits : kTcSplits, sp, M);
+            ly.attn_gate.svh, ly.o.suh, d_xrot_h, asp, asp, sp, M);
     }
 
     template <int M>

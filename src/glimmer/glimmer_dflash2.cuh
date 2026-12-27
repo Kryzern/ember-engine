@@ -90,8 +90,8 @@ void gl_df_q8_mma_kernel(DfQ8 W, const half* __restrict__ xh, float* __restrict_
     #pragma unroll 4
     for (int p = p0; p < p1; ++p, w += kStep, x += 4) {
         uint2 wt[2];
-        wt[0] = __ldg(w);
-        if constexpr (!Q4) wt[1] = __ldg(w + 32);
+        wt[0] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w));
+        if constexpr (!Q4) wt[1] = gl_ldg_ef_u2(reinterpret_cast<const uint32_t*>(w + 32));
         const uint4 xt[2] = {__ldg(x), __ldg(x + x_hi)};
         #pragma unroll
         for (int t = 0; t < 2; ++t) {
