@@ -1,0 +1,1161 @@
+"""Ember Muse-Glimmer-1.5-30B EXL3 OpenAI-Compatible Server (zero external pip dependencies).
+
+Serves /health, /v1/models, and /v1/chat/completions (streaming SSE + non-streaming) on port 19125,
+backed by native CUDA glimmer_worker.exe with:
+  - Exact pure-stdlib o200k_base / Muse-Glimmer byte-level BPE tokenizer
+  - Exact official chat_template.jinja formatting (reasoning_effort: low/medium/high/xhigh -> 8/32/256/512)
+  - Multi-channel recipient parser (to=self -> reasoning_content, to=user/commentary -> content,
+    to=<tool> -> <atem:function_calls> OpenAI tool_calls)
+  - Empty-reply thought-channel recovery guard (if model emits <|eot|> after to=self with no user reply)
+"""
+
+import argparse
+import base64
+import datetime
+import hashlib
+import html
+import http.server
+import io
+import itertools
+import json
+import math
+import os
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+
+try:
+    from PIL import Image as _PILImage
+    import numpy as _np
+except ImportError:
+    _PILImage = None
+    _np = None
+
+
+# -----------------------------------------------------------------------------
+# Pure-Python Exact Byte-Level BPE Tokenizer (o200k_base / Muse-Glimmer regex)
+# -----------------------------------------------------------------------------
+def _bytes_to_unicode() -> dict[int, str]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, [chr(c) for c in cs]))
+
+
+def _glimmer_pretokenize(text: str) -> list[str]:
+    """Exact stdlib implementation of Muse-Glimmer's tokenizer.json Split regex (o200k_base):
+      [^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    | [^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    | \\p{N}{1,3}
+    |  ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*
+    | \\s*[\\r\\n]+
+    | \\s+(?!\\S)
+    | \\s+
+    """
+    cat = unicodedata.category
+    n = len(text)
+    out: list[str] = []
+
+    def is_L(c: str) -> bool:
+        return cat(c)[0] == "L"
+
+    def is_N(c: str) -> bool:
+        return cat(c)[0] == "N"
+
+    def is_upper_like(c: str) -> bool:
+        ct = cat(c)
+        return ct in ("Lu", "Lt", "Lm", "Lo") or ct[0] == "M"
+
+    def is_lower_like(c: str) -> bool:
+        ct = cat(c)
+        return ct in ("Ll", "Lm", "Lo") or ct[0] == "M"
+
+    def is_punct(c: str) -> bool:
+        return (not c.isspace()) and cat(c)[0] not in ("L", "N")
+
+    def match_contraction(pos: int) -> int:
+        if pos < n and text[pos] == "'" and pos + 1 < n:
+            two = text[pos + 1:pos + 3].lower()
+            if two in ("re", "ve", "ll"):
+                return 3
+            if two[:1] in ("s", "t", "m", "d"):
+                return 2
+        return 0
+
+    def try_alt1(pos: int) -> int:
+        # [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
+        # Note: regex engine is greedy on prefix -> try with optional prefix first, then without.
+        for start in (pos + 1, pos):
+            if start == pos + 1:
+                c0 = text[pos]
+                if c0 in "\r\n" or is_L(c0) or is_N(c0) or start >= n:
+                    continue
+            # Greedy upper_like* followed by >=1 lower_like (backtrack over shared Lm/Lo/M if needed)
+            k = start
+            while k < n and is_upper_like(text[k]):
+                k += 1
+            # Now try longest lower_like run starting at j <= k
+            best_end = -1
+            for j in range(k, start - 1, -1):
+                if j < n and is_lower_like(text[j]):
+                    m = j
+                    while m < n and is_lower_like(text[m]):
+                        m += 1
+                    best_end = m
+                    break
+            if best_end > start:
+                return best_end + match_contraction(best_end)
+        return -1
+
+    def try_alt2(pos: int) -> int:
+        # [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
+        for start in (pos + 1, pos):
+            if start == pos + 1:
+                c0 = text[pos]
+                if c0 in "\r\n" or is_L(c0) or is_N(c0) or start >= n:
+                    continue
+            if start < n and is_upper_like(text[start]):
+                k = start
+                while k < n and is_upper_like(text[k]):
+                    k += 1
+                while k < n and is_lower_like(text[k]):
+                    k += 1
+                return k + match_contraction(k)
+        return -1
+
+    i = 0
+    while i < n:
+        end = try_alt1(i)
+        if end > i:
+            out.append(text[i:end])
+            i = end
+            continue
+        end = try_alt2(i)
+        if end > i:
+            out.append(text[i:end])
+            i = end
+            continue
+        # 3. \p{N}{1,3}
+        if is_N(text[i]):
+            k = i + 1
+            while k < n and k - i < 3 and is_N(text[k]):
+                k += 1
+            out.append(text[i:k])
+            i = k
+            continue
+        # 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        s = i + 1 if (text[i] == " " and i + 1 < n and is_punct(text[i + 1])) else i
+        if is_punct(text[s]):
+            k = s
+            while k < n and is_punct(text[k]):
+                k += 1
+            while k < n and text[k] in "\r\n/":
+                k += 1
+            out.append(text[i:k])
+            i = k
+            continue
+        # 5-7. whitespace runs
+        k = i
+        while k < n and text[k].isspace():
+            k += 1
+        ws = text[i:k]
+        last_nl = max(ws.rfind("\n"), ws.rfind("\r"))
+        if last_nl >= 0:
+            out.append(ws[:last_nl + 1])
+            i += last_nl + 1
+            continue
+        if k == n:
+            out.append(ws)
+            i = k
+            continue
+        if len(ws) >= 2:
+            out.append(ws[:-1])
+            i = k - 1
+            continue
+        out.append(ws)
+        i = k
+    return out
+
+
+class GlimmerBpeTokenizer:
+    def __init__(self, tokenizer_json_path: str):
+        t0 = time.time()
+        with open(tokenizer_json_path, "r", encoding="utf-8") as f:
+            tj = json.load(f)
+        self.vocab: dict[str, int] = dict(tj["model"]["vocab"])
+        self.id2tok: dict[int, str] = {v: k for k, v in self.vocab.items()}
+        self.specials: dict[str, int] = {}
+        for at in tj.get("added_tokens", []):
+            self.vocab[at["content"]] = at["id"]
+            self.id2tok[at["id"]] = at["content"]
+            if at.get("special", False) or at["content"].startswith("<|"):
+                self.specials[at["content"]] = at["id"]
+
+        merges = tj["model"]["merges"]
+        self.bpe_ranks: dict[tuple[str, str], int] = {}
+        for i, m in enumerate(merges):
+            if isinstance(m, str):
+                a, b = m.split(" ", 1)
+            else:
+                a, b = m[0], m[1]
+            self.bpe_ranks[(a, b)] = i
+
+        self.b2u = _bytes_to_unicode()
+        self.u2b = {v: k for k, v in self.b2u.items()}
+        self._bpe_cache: dict[str, list[str]] = {}
+        # Longest-first special token splitter so encode_with_specials handles <|start|>, <|message|>, <|eot|>, etc.
+        spec_list = sorted(self.specials.keys(), key=len, reverse=True)
+        self._spec_re = re.compile("|".join(re.escape(s) for s in spec_list)) if spec_list else None
+        print(f"[GLIMMER-TOK] Loaded {len(self.vocab)} vocab + {len(self.bpe_ranks)} merges in {time.time()-t0:.2f}s", flush=True)
+
+    def _bpe(self, token: str) -> list[str]:
+        cached = self._bpe_cache.get(token)
+        if cached is not None:
+            return cached
+        word = tuple(token)
+        if len(word) <= 1:
+            return [token]
+        while True:
+            best_pair = None
+            best_rank = 10**18
+            for i in range(len(word) - 1):
+                pair = (word[i], word[i + 1])
+                r = self.bpe_ranks.get(pair)
+                if r is not None and r < best_rank:
+                    best_rank = r
+                    best_pair = pair
+            if best_pair is None:
+                break
+            a, b = best_pair
+            new_word = []
+            i = 0
+            while i < len(word):
+                if i + 1 < len(word) and word[i] == a and word[i + 1] == b:
+                    new_word.append(a + b)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            word = tuple(new_word)
+            if len(word) == 1:
+                break
+        res = list(word)
+        if len(self._bpe_cache) < 65536:
+            self._bpe_cache[token] = res
+        return res
+
+    def encode_plain(self, text: str) -> list[int]:
+        if not text:
+            return []
+        ids: list[int] = []
+        for chunk in _glimmer_pretokenize(text):
+            u_chunk = "".join(self.b2u[b] for b in chunk.encode("utf-8"))
+            tid = self.vocab.get(u_chunk)
+            if tid is not None:
+                ids.append(tid)
+            else:
+                for sub in self._bpe(u_chunk):
+                    st = self.vocab.get(sub)
+                    if st is not None:
+                        ids.append(st)
+        return ids
+
+    def encode_with_specials(self, text: str) -> list[int]:
+        if not self._spec_re:
+            return self.encode_plain(text)
+        ids: list[int] = []
+        pos = 0
+        for m in self._spec_re.finditer(text):
+            if m.start() > pos:
+                ids.extend(self.encode_plain(text[pos:m.start()]))
+            ids.append(self.specials[m.group(0)])
+            pos = m.end()
+        if pos < len(text):
+            ids.extend(self.encode_plain(text[pos:]))
+        return ids
+
+    def decode_token(self, tid: int, pending_bytes: bytearray) -> str:
+        t = self.id2tok.get(tid, "")
+        if t in self.specials:
+            return t
+        for ch in t:
+            b = self.u2b.get(ch)
+            if b is not None:
+                pending_bytes.append(b)
+        try:
+            text = pending_bytes.decode("utf-8")
+            pending_bytes.clear()
+            return text
+        except UnicodeDecodeError:
+            return ""
+
+
+# -----------------------------------------------------------------------------
+# Official Muse-Glimmer-1.5 Chat Template Renderer (exact match to chat_template.jinja)
+# -----------------------------------------------------------------------------
+REASONING_EFFORT_MAP = {
+    "off": 8,
+    "none": 8,
+    "minimal": 8,
+    "low": 8,
+    "medium": 32,
+    "high": 256,
+    "xhigh": 512,
+    "max": 512,
+}
+
+
+def _esc(val) -> str:
+    return str(val).replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+
+
+def _esc_header(val) -> str:
+    return _esc(val).replace("\r", " ").replace("\n", " ")
+
+
+def _esc_attr(val) -> str:
+    return (
+        _esc_header(val)
+        .replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _extract_image_url(part: dict) -> str:
+    url = part.get("image_url") or part.get("url") or ""
+    if isinstance(url, dict):
+        url = url.get("url", "")
+    if not url and isinstance(part.get("source"), dict):
+        src = part["source"]
+        if src.get("data"):
+            mt = src.get("media_type", "image/png")
+            url = f"data:{mt};base64,{src['data']}"
+        elif src.get("url"):
+            url = src["url"]
+    if not url and isinstance(part.get("data"), str):
+        mt = part.get("mimeType") or part.get("media_type") or "image/png"
+        url = f"data:{mt};base64,{part['data']}"
+    return str(url or "")
+
+
+def _render_content(content, on_image=None) -> str:
+    if isinstance(content, str):
+        return _esc(content)
+    if content is None:
+        return ""
+    out = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        pt = part.get("type", "")
+        if pt in ("image", "input_image", "image_url"):
+            n_tok = on_image(_extract_image_url(part)) if on_image is not None else 0
+            if n_tok > 0:
+                out.append("<|image_start|>" + ("<|patch|>" * n_tok) + "<|image_end|>")
+            else:
+                out.append("<|patch|>")
+        elif pt in ("video", "input_video", "video_url"):
+            out.append("<|video|>")
+        elif pt in ("text", "input_text", "output_text"):
+            out.append(_esc(part.get("text", "")))
+    return "".join(out)
+
+
+def _render_atem(tc: dict) -> str:
+    fn = tc.get("function", tc) if isinstance(tc, dict) else {}
+    name = fn.get("name", "")
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        s = args.strip()
+        try:
+            args = json.loads(s) if s else {}
+        except Exception:
+            args = {"raw": args}
+    if not isinstance(args, dict):
+        args = {}
+    lines = [f'<atem:function_calls>\n<atem:invoke name="{_esc_attr(name)}">\n']
+    for k, v in args.items():
+        if isinstance(v, bool):
+            val_s = "true" if v else "false"
+        elif v is None:
+            val_s = "null"
+        elif isinstance(v, (dict, list)):
+            val_s = _esc(json.dumps(v, ensure_ascii=False))
+        else:
+            val_s = _esc(v)
+        lines.append(f'<atem:parameter name="{_esc_attr(k)}">{val_s}</atem:parameter>\n')
+    lines.append("</atem:invoke>\n</atem:function_calls>")
+    return "".join(lines)
+
+
+def _fn_line(name: str, fn: dict) -> str:
+    desc = fn.get("description") or ""
+    p = fn.get("parameters") or {}
+    if isinstance(p, dict) and len(p) == 0:
+        p_str = '{"type": "object", "properties": {}, "additionalProperties": false}'
+    elif isinstance(p, dict) and "additionalProperties" not in p:
+        p_str = json.dumps(p, ensure_ascii=False)[:-1] + ', "additionalProperties": false}'
+    else:
+        p_str = json.dumps(p, ensure_ascii=False)
+    return (
+        f'\n{{"name": {_esc(json.dumps(name, ensure_ascii=False))}, '
+        f'"description": {_esc(json.dumps(desc, ensure_ascii=False))}, '
+        f'"parameters": {_esc(p_str)}}}'
+    )
+
+
+def _render_tool_defs(tools: list) -> str:
+    header = (
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n'
+        '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n'
+        '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n...\n'
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n"
+    )
+    meta = ""
+    fns = ""
+    loose = False
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "namespace":
+            ns_name = tool.get("name", "")
+            ns_desc = tool.get("description") or ""
+            meta += f'\n{{"name": {_esc(json.dumps(ns_name))}, "description": {_esc(json.dumps(ns_desc))}}}'
+            for m in tool.get("tools") or []:
+                mfn = m.get("function", m) if isinstance(m, dict) else {}
+                fns += _fn_line(f"{ns_name}.{mfn.get('name', '')}", mfn)
+        else:
+            fn = tool.get("function", tool)
+            if not loose:
+                meta += '\n{"name": "", "description": ""}'
+                loose = True
+            fns += _fn_line(fn.get("name", ""), fn)
+
+    footer = (
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.example_function_name_1">\n'
+        '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.example_function_name_2">\n'
+        '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n"multiple" lines\n</atem:parameter>\n'
+        '<atem:parameter name="example_parameter_3">value_3</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."
+    )
+    return header + "// Tool metadata" + meta + "\n// Function schemas" + fns + footer
+
+
+def _render_valid_recipients(tools: list | None) -> str:
+    recipients = ['"self"', '"commentary"']
+    lines = [
+        "Use the appropriate recipient for each message:\n\n",
+        '- "self": private reasoning and tool planning.\n',
+        '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n',
+    ]
+    if tools:
+        first = None
+        names: list[str] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if tool.get("type") == "namespace":
+                names.append(f"{tool.get('name', '')}.*")
+            elif first is None:
+                fn = tool.get("function", tool)
+                first = fn.get("name", "")
+                names.append(f"[func_name] (e.g., {first})")
+        for nm in sorted(set(names)):
+            recipients.append(f'"{_esc_header(nm)}"')
+        lines.append('- "tool" or "[tool name]": the name of the tool to call.\n')
+    recipients.append('"user"')
+    lines.append(
+        '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n'
+    )
+    lines.append(f"\n# Valid recipients: {', '.join(recipients)}.")
+    return "".join(lines)
+
+
+def render_glimmer_chat(
+    messages: list[dict],
+    tools: list | None = None,
+    reasoning_effort: str = "high",
+    response_format: dict | None = None,
+    current_date: str | None = None,
+    add_generation_prompt: bool = True,
+    on_image=None,
+) -> str:
+    eff_key = str(reasoning_effort or "high").lower()
+    strength = REASONING_EFFORT_MAP.get(eff_key, 256)
+    if current_date is None:
+        current_date = datetime.date.today().strftime("%Y-%m-%d")
+
+    instructions = None
+    rest = list(messages)
+    if rest and rest[0].get("role") in ("system", "developer"):
+        instructions = (
+            _render_content(rest[0].get("content"), on_image=on_image)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH")
+        )
+        rest = rest[1:]
+
+    sys_parts = [
+        "You are an open source large language model trained by Meta Superintelligence Labs",
+        "Knowledge cutoff: 2026-02-28.",
+    ]
+    if current_date:
+        sys_parts.append(f"Current date: {current_date}.")
+    if instructions:
+        sys_parts.append(instructions)
+    if tools:
+        sys_parts.append(_render_tool_defs(tools).strip())
+    if (
+        isinstance(response_format, dict)
+        and response_format.get("type") == "json_schema"
+        and isinstance(response_format.get("json_schema"), dict)
+        and isinstance(response_format["json_schema"].get("schema"), dict)
+    ):
+        sch = json.dumps(response_format["json_schema"]["schema"], ensure_ascii=False)
+        sys_parts.append(f"In your final response to the user's latest message the output must adhere to the following json schema: {_esc(sch)}")
+    if "reasoning strength:" not in (instructions or "").lower():
+        sys_parts.append(f"Reasoning strength: {strength}.")
+    sys_parts.append(_render_valid_recipients(tools).strip())
+
+    out = ["<|begin_of_text|><|start|>system<|message|>", "\n\n".join(sys_parts), "<|eot|>"]
+
+    for idx, msg in enumerate(rest):
+        role = msg.get("role", "user")
+        same_next = (idx + 1 < len(rest)) and (rest[idx + 1].get("role") == role)
+        end_token = "<|eom|>" if same_next else "<|eot|>"
+
+        if role in ("system", "developer"):
+            out.append(f"<|start|>{role}<|message|>{_render_content(msg.get('content'), on_image=on_image)}<|eot|>")
+        elif role == "user":
+            out.append(f"<|start|>user<|message|>{_render_content(msg.get('content'), on_image=on_image)}<|eot|>")
+        elif role == "tool":
+            tname = msg.get("name")
+            if not tname:
+                tcid = msg.get("tool_call_id")
+                for m in messages:
+                    for tc in m.get("tool_calls") or []:
+                        if tcid is not None and tc.get("id") == tcid:
+                            tname = (tc.get("function") or {}).get("name")
+                tname = tname or tcid or "tool"
+            out.append(
+                f'<|start|>tool {_esc_header(tname)}<|message|><tool_output name="{_esc_attr(tname)}">\n'
+                f"{_render_content(msg.get('content'), on_image=on_image)}\n</tool_output><|eot|>"
+            )
+        elif role == "assistant":
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                out.append(f"<|start|>assistant to=self<|message|>{_esc(reasoning)}<|eom|>")
+            body = _render_content(msg.get("content"), on_image=on_image)
+            tcs = msg.get("tool_calls") or []
+            if tcs:
+                if body:
+                    out.append(f"<|start|>assistant to=commentary<|message|>{body}<|eom|>")
+                for j, tc in enumerate(tcs):
+                    fn_name = (tc.get("function") or tc).get("name", "")
+                    tok_end = end_token if j == len(tcs) - 1 else "<|eom|>"
+                    out.append(f"<|start|>assistant to={_esc_header(fn_name)}<|message|>{_render_atem(tc)}{tok_end}")
+            elif body or not reasoning:
+                recipient = msg.get("recipient") or "user"
+                end_turn = True if recipient == "user" else (False if recipient in ("self", "commentary") else bool(msg.get("end_turn", False)))
+                out.append(f"<|start|>assistant to={_esc_header(recipient)}<|message|>{body}{'<|eot|>' if end_turn else '<|eom|>'}")
+
+    if add_generation_prompt:
+        out.append("<|start|>assistant")
+    return "".join(out)
+
+
+# -----------------------------------------------------------------------------
+# <atem:function_calls> Tool-Call Parser
+# -----------------------------------------------------------------------------
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">\r?\n?([\s\S]*?)(?:</atem:invoke>|$)')
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">([\s\S]*?)</atem:parameter>')
+
+
+def _tool_param_schemas(fn_name: str, tools: list | None) -> dict:
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function", t)
+        if isinstance(fn, dict) and fn.get("name") == fn_name:
+            params = fn.get("parameters") or {}
+            props = params.get("properties") or {}
+            return props if isinstance(props, dict) else {}
+    return {}
+
+
+def _decode_param_val(raw: str, schema: dict | None):
+    kind = schema.get("type") if isinstance(schema, dict) else None
+    if isinstance(kind, list):
+        kind = next((x for x in kind if x != "null"), None)
+    if kind == "string":
+        return raw
+    try:
+        val = json.loads(raw)
+        if kind == "integer" and isinstance(val, float) and val.is_integer():
+            return int(val)
+        return val
+    except Exception:
+        return raw
+
+
+def parse_atem_tool_calls(body: str, tools: list | None = None) -> list[dict]:
+    calls = []
+    for im in _ATEM_INVOKE_RE.finditer(body):
+        name = html.unescape(im.group(1)).strip()
+        inner = im.group(2)
+        schemas = _tool_param_schemas(name, tools)
+        args = {}
+        for pm in _ATEM_PARAM_RE.finditer(inner):
+            pk = html.unescape(pm.group(1)).strip()
+            pv = pm.group(2)
+            args[pk] = _decode_param_val(pv, schemas.get(pk))
+        calls.append({"name": name, "arguments": json.dumps(args, ensure_ascii=False)})
+    return calls
+
+
+# -----------------------------------------------------------------------------
+# Native CUDA glimmer_worker.exe Process Bridge
+# -----------------------------------------------------------------------------
+def _muse_smart_resize(width: int, height: int, patch_size: int = 28, max_tokens: int = 1024) -> tuple[int, int]:
+    """Exact match to MuseGlimmerImageProcessor.smart_resize (returns (new_width, new_height))."""
+    ideal_h = height / patch_size
+    ideal_w = width / patch_size
+    ratio = ideal_w / ideal_h if ideal_h > 0 else 1.0
+    if ideal_h * ideal_w > max_tokens:
+        ideal_h = (max_tokens / ratio) ** 0.5
+        ideal_w = ideal_h * ratio
+    cands = list(set(itertools.product(
+        [math.floor(ideal_h), math.ceil(ideal_h)],
+        [math.floor(ideal_w), math.ceil(ideal_w)],
+    )))
+    cands = [(ph, pw) for ph, pw in cands if ph >= 1 and pw >= 1 and ph * pw <= max_tokens]
+    if not cands:
+        cands = [(max(1, round(ideal_h)), max(1, round(ideal_w)))]
+    ph, pw = min(cands, key=lambda g: abs(g[0] / g[1] - height / width))
+    return pw * patch_size, ph * patch_size
+
+
+class GlimmerWorkerBridge:
+    def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
+        self.lock = threading.Lock()
+        self.req_lock = threading.Lock()
+        self.args = (worker_exe, model_dir, max_ctx)
+        self._launch()
+
+    def clear_images(self):
+        with self.lock:
+            self.ensure_alive()
+            self.proc.stdin.write("CLEAR_IMGS\n")
+            self.proc.stdin.flush()
+            for line in self.proc.stdout:
+                if line.strip() == "IMG_CLEARED":
+                    break
+
+    def encode_image_url(self, url: str) -> int:
+        if _PILImage is None or _np is None or not url:
+            return 0
+        try:
+            raw_bytes = None
+            if url.startswith("data:"):
+                b64 = url.split(",", 1)[1]
+                raw_bytes = base64.b64decode(b64)
+                img = _PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
+            elif os.path.exists(url):
+                raw_bytes = open(url, "rb").read()
+                img = _PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
+            else:
+                return 0
+
+            max_toks = int(os.environ.get("EMBER_IMG_MAX_TOKENS", "1024"))
+            max_toks = max(16, min(4096, max_toks))
+            nw, nh = _muse_smart_resize(img.width, img.height, patch_size=28, max_tokens=max_toks)
+            if (nw, nh) != img.size:
+                img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+
+            arr = _np.asarray(img, dtype=_np.float32)
+            arr = (arr * (1.0 / 255.0) - 0.5) * 2.0
+            arr = _np.ascontiguousarray(arr.transpose(2, 0, 1))
+            h_key = hashlib.sha256(raw_bytes + f"|{nw}x{nh}".encode()).hexdigest()[:16]
+
+            tmp_path = os.path.join(tempfile.gettempdir(), f"glimmer_img_{uuid.uuid4().hex[:8]}.bin")
+            arr.tofile(tmp_path)
+            try:
+                with self.lock:
+                    self.ensure_alive()
+                    self.proc.stdin.write(f"IMG {nh} {nw} {tmp_path} {h_key}\n")
+                    self.proc.stdin.flush()
+                    for line in self.proc.stdout:
+                        s = line.strip()
+                        if s.startswith("IMG_OK "):
+                            n_tok = int(s.split()[1])
+                            print(f"[IMG] {img.width}x{img.height} -> {n_tok} tokens (hash={h_key})", flush=True)
+                            return n_tok
+                        if s == "IMG_ERR":
+                            print("[IMG] worker failed to encode image", flush=True)
+                            return 0
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        except Exception as e:
+            print(f"[IMG] encode_image_url error: {e}", flush=True)
+        return 0
+
+    def ensure_alive(self):
+        rc = self.proc.poll()
+        if rc is not None:
+            print(f"[GLIMMER-SERVE] worker died (rc={rc}); respawning", flush=True)
+            self._launch()
+
+    def _launch(self):
+        worker_exe, model_dir, max_ctx = self.args
+        self.ready = False
+        print(f"[GLIMMER-SERVE] Launching {worker_exe} ({model_dir}, ctx={max_ctx}) ...", flush=True)
+        self.proc = subprocess.Popen(
+            [worker_exe, model_dir, str(max_ctx)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            bufsize=1,
+        )
+        for line in self.proc.stdout:
+            line = line.strip()
+            if line == "READY":
+                self.ready = True
+                print("[GLIMMER-SERVE] Muse-Glimmer-1.5-30B EXL3 worker READY!", flush=True)
+                break
+            elif line:
+                print(line, flush=True)
+        if not self.ready:
+            raise RuntimeError("glimmer_worker.exe exited before READY")
+
+    def generate_stream(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        temperature: float = 1.0,
+        top_p: float = 0.95,
+        top_k: int = 64,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+    ):
+        n_prompt = len(prompt_ids)
+        with self.lock:
+            self.ensure_alive()
+            cmd = (
+                f"GENX {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} "
+                f"{repetition_penalty:.4f} {presence_penalty:.4f} "
+                + " ".join(str(i) for i in prompt_ids)
+                + "\n"
+            )
+            self.proc.stdin.write(cmd)
+            self.proc.stdin.flush()
+            done_seen = False
+            t_start = t_last = time.time()
+            n_tok = n_last = 0
+            try:
+                for line in self.proc.stdout:
+                    line = line.strip()
+                    if line.startswith("T "):
+                        n_tok += 1
+                        now = time.time()
+                        if now - t_last >= 5.0:
+                            print(
+                                f"[LIVE] {n_tok} tok | {(n_tok - n_last) / (now - t_last):.1f} tok/s now | "
+                                f"{n_tok / (now - t_start):.1f} tok/s avg",
+                                flush=True,
+                            )
+                            t_last, n_last = now, n_tok
+                        yield int(line[2:])
+                    elif line.startswith("DONE"):
+                        done_seen = True
+                        parts = line.split()
+                        tps = float(parts[2]) if len(parts) >= 3 else 0.0
+                        extra = " ".join(parts[3:]).strip("()")
+                        print(f"[GEN] {parts[1]} tokens @ {tps:.1f} tok/s (prompt={n_prompt}) {extra}", flush=True)
+                        break
+            finally:
+                if not done_seen:
+                    for line in self.proc.stdout:
+                        if line.strip().startswith("DONE"):
+                            break
+
+
+# -----------------------------------------------------------------------------
+# Multi-Channel Glimmer Stream Parser + Empty-Reply Thought-Channel Guard
+# -----------------------------------------------------------------------------
+class GlimmerTurnParser:
+    """Parses Muse-Glimmer's `to=<recipient><|message|><body><|eom|><|start|>assistant...` stream
+    into structured events: ('reasoning', str), ('content', str), ('tool_call', dict).
+    """
+
+    def __init__(self, tools: list | None = None):
+        self.tools = tools
+        self.state = "header"  # header -> body
+        self.hdr_buf = ""
+        self.recipient = "user"
+        self.tool_buf = ""
+        self.seen_self = False
+        self.seen_user_content = False
+        self.seen_tool_call = False
+
+    def feed(self, piece: str) -> list[tuple[str, object]]:
+        events: list[tuple[str, object]] = []
+        if not piece:
+            return events
+
+        if piece in ("<|eom|>", "<|eot|>", "<|end_of_text|>"):
+            events.extend(self._flush_segment())
+            self.state = "header"
+            self.hdr_buf = ""
+            return events
+
+        if piece == "<|start|>":
+            events.extend(self._flush_segment())
+            self.state = "header"
+            self.hdr_buf = ""
+            return events
+
+        if piece == "<|message|>":
+            # Extract recipient from header (e.g. " to=self", "assistant to=user", "assistant to=read_file")
+            m = re.search(r"to=([^\s<>]+)", self.hdr_buf)
+            self.recipient = m.group(1).strip() if m else "user"
+            self.hdr_buf = ""
+            self.tool_buf = ""
+            self.state = "body"
+            if self.recipient == "self":
+                self.seen_self = True
+            return events
+
+        if self.state == "header":
+            self.hdr_buf += piece
+            return events
+
+        # Body routing by recipient
+        if self.recipient == "self":
+            events.append(("reasoning", piece))
+        elif self.recipient in ("user", "commentary"):
+            self.seen_user_content = True
+            events.append(("content", piece))
+        else:
+            # Tool recipient (e.g., to=read_file or to=tool)
+            self.tool_buf += piece
+        return events
+
+    def finish(self) -> list[tuple[str, object]]:
+        return self._flush_segment()
+
+    def _flush_segment(self) -> list[tuple[str, object]]:
+        events: list[tuple[str, object]] = []
+        if self.state == "body" and self.recipient not in ("self", "user", "commentary") and self.tool_buf:
+            parsed = parse_atem_tool_calls(self.tool_buf, self.tools)
+            if parsed:
+                for call in parsed:
+                    self.seen_tool_call = True
+                    events.append(("tool_call", call))
+            else:
+                # Fallback: if model wrote plain text under an unknown recipient, surface it
+                self.seen_user_content = True
+                events.append(("content", self.tool_buf))
+            self.tool_buf = ""
+        return events
+
+
+def guarded_glimmer_stream(worker, tok: GlimmerBpeTokenizer, prompt_ids: list[int], max_tokens: int, tools, *samp):
+    """Streams tokens from glimmer_worker and recovers from Glimmer's empty-reply thought-channel quirk:
+    if the model finishes `to=self` with <|eot|> and emits zero user content & zero tool calls,
+    we inject `<|eom|><|start|>assistant to=user<|message|>` and continue via prefix cache!
+    """
+    parser = GlimmerTurnParser(tools=tools)
+    pending = bytearray()
+    all_ids = list(prompt_ids)
+    n_comp = 0
+
+    for tid in worker.generate_stream(all_ids, max_tokens, *samp):
+        all_ids.append(tid)
+        n_comp += 1
+        piece = tok.decode_token(tid, pending)
+        for ev in parser.feed(piece):
+            yield ev, n_comp
+
+    for ev in parser.finish():
+        yield ev, n_comp
+
+    # Empty-reply guard: thought channel ran, then hit <|eot|> without writing to=user or any tool call
+    if parser.seen_self and not parser.seen_user_content and not parser.seen_tool_call and n_comp < max_tokens - 16:
+        print("[GLIMMER-GUARD] Empty reply after to=self; forcing <|eom|><|start|>assistant to=user<|message|>", flush=True)
+        nudge = tok.encode_with_specials("<|eom|><|start|>assistant to=user<|message|>")
+        all_ids.extend(nudge)
+        rem = max_tokens - n_comp
+        pending2 = bytearray()
+        for tid in worker.generate_stream(all_ids, rem, *samp):
+            n_comp += 1
+            piece = tok.decode_token(tid, pending2)
+            if piece in ("<|eot|>", "<|end_of_text|>", "<|eom|>"):
+                break
+            if piece:
+                yield ("content", piece), n_comp
+
+
+# -----------------------------------------------------------------------------
+# OpenAI-Compatible HTTP Server (/health, /v1/models, /v1/chat/completions)
+# -----------------------------------------------------------------------------
+def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id: str):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _write_sse_chunk(self, payload_str: str):
+            raw = payload_str.encode("utf-8")
+            self.wfile.write(f"{len(raw):X}\r\n".encode("ascii") + raw + b"\r\n")
+            self.wfile.flush()
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send_json(200 if worker.ready else 503, {"status": "ok" if worker.ready else "loading"})
+            elif self.path in ("/v1/models", "/models"):
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [
+                        {"id": model_id, "object": "model", "owned_by": "ember"},
+                        {"id": "muse-glimmer-1.5-30b-exl3", "object": "model", "owned_by": "ember"},
+                    ],
+                })
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path not in ("/v1/chat/completions", "/chat/completions"):
+                self._send_json(404, {"error": "not found"})
+                return
+            clen = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(clen).decode("utf-8"))
+
+            messages = req.get("messages", [])
+            tools = req.get("tools") or None
+            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16384)
+            stream = bool(req.get("stream", False))
+            reasoning_effort = req.get("reasoning_effort", "high")
+            temperature = float(req.get("temperature", 1.0))
+            top_p = float(req.get("top_p", 0.95))
+            top_k = int(req.get("top_k", 64))
+            rep_pen = float(req.get("repetition_penalty", req.get("repeat_penalty", 1.0)))
+            pres_pen = float(req.get("presence_penalty", 0.0))
+            response_format = req.get("response_format")
+
+            with worker.req_lock:
+                worker.clear_images()
+                n_imgs = 0
+                def _on_img(u: str) -> int:
+                    nonlocal n_imgs
+                    nt = worker.encode_image_url(u)
+                    if nt > 0:
+                        n_imgs += 1
+                    return nt
+
+                prompt_text = render_glimmer_chat(
+                    messages=messages,
+                    tools=tools,
+                    reasoning_effort=reasoning_effort,
+                    response_format=response_format,
+                    on_image=_on_img,
+                )
+                prompt_ids = tok.encode_with_specials(prompt_text)
+                print(
+                    f"[REQ] prompt={len(prompt_ids)} max_tokens={max_tokens} temp={temperature} top_p={top_p} "
+                    f"top_k={top_k} effort={reasoning_effort} tools={len(tools or [])} imgs={n_imgs}",
+                    flush=True,
+                )
+
+                cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                created = int(time.time())
+
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+
+                    tc_count = 0
+                    n_comp = 0
+                    include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
+                    try:
+                        init_chunk = {
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                        self._write_sse_chunk(f"data: {json.dumps(init_chunk)}\n\n")
+
+                        for (kind, payload), n_comp in guarded_glimmer_stream(
+                            worker, tok, prompt_ids, max_tokens, tools,
+                            temperature, top_p, top_k, rep_pen, pres_pen,
+                        ):
+                            if kind == "reasoning":
+                                delta = {"reasoning_content": payload}
+                            elif kind == "content":
+                                delta = {"content": payload}
+                            else:
+                                delta = {"tool_calls": [{
+                                    "index": tc_count,
+                                    "id": f"call_{uuid.uuid4().hex[:10]}",
+                                    "type": "function",
+                                    "function": payload,
+                                }]}
+                                tc_count += 1
+                            chunk = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                            }
+                            self._write_sse_chunk(f"data: {json.dumps(chunk)}\n\n")
+
+                        done_chunk = {
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tc_count > 0 else "stop"}],
+                        }
+                        self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
+                        if include_usage:
+                            usage_chunk = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                                "choices": [],
+                                "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
+                            }
+                            self._write_sse_chunk(f"data: {json.dumps(usage_chunk)}\n\n")
+                        self._write_sse_chunk("data: [DONE]\n\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                        pass
+                else:
+                    content_parts, think_parts, tool_calls = [], [], []
+                    n_comp = 0
+                    for (kind, payload), n_comp in guarded_glimmer_stream(
+                        worker, tok, prompt_ids, max_tokens, tools,
+                        temperature, top_p, top_k, rep_pen, pres_pen,
+                    ):
+                        if kind == "reasoning":
+                            think_parts.append(payload)
+                        elif kind == "content":
+                            content_parts.append(payload)
+                        else:
+                            tool_calls.append({
+                                "id": f"call_{uuid.uuid4().hex[:10]}",
+                                "type": "function",
+                                "function": payload,
+                            })
+
+                    msg: dict = {"role": "assistant", "content": "".join(content_parts) or None}
+                    if think_parts:
+                        msg["reasoning_content"] = "".join(think_parts)
+                    if tool_calls:
+                        msg["tool_calls"] = tool_calls
+                    self._send_json(200, {
+                        "id": cid, "object": "chat.completion", "created": created, "model": model_id,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                        "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
+                    })
+
+    return Handler
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def _default_worker() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.path.join(here, "glimmer_worker.exe"),
+        os.path.join(here, "build", "glimmer_worker.exe"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(here, "build", "glimmer_worker.exe")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, help="Path to Muse-Glimmer-1.5-30B EXL3 checkpoint directory")
+    ap.add_argument("--worker", default=_default_worker())
+    ap.add_argument("--max-context", type=int, default=131072)
+    ap.add_argument("--port", type=int, default=19125)
+    ap.add_argument("--bind", default="127.0.0.1")
+    ap.add_argument("--model-id", default="ember-glimmer-1.5-30b")
+    args = ap.parse_args()
+
+    tok = GlimmerBpeTokenizer(os.path.join(args.model, "tokenizer.json"))
+    worker = GlimmerWorkerBridge(args.worker, args.model, args.max_context)
+    srv = ThreadedHTTPServer((args.bind, args.port), make_handler(tok, worker, args.model_id))
+    print(f"[GLIMMER-SERVE] Ember Muse-Glimmer-1.5-30B OpenAI server listening on http://{args.bind}:{args.port}/v1", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if worker.proc.poll() is None:
+            worker.proc.terminate()
+
+
+if __name__ == "__main__":
+    main()

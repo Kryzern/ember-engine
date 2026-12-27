@@ -4,8 +4,56 @@
 
 A standalone Windows CUDA inference engine built for running large local models fast on 16 GB consumer GPUs:
 
+- **v2.2.0 ([Ember-Glimmer-1.5-30B](https://huggingface.co/Kryzern/Ember-Glimmer-1.5-30B), `Muse-Glimmer-1.5-30B` EXL3):** Bandwidth-saturated dense EXL3 kernels, 16-node DFlash-2 speculative tree with lossless 1-bit block-screen draft `lm_head`, lossless stochastic `top_p` tree rejection sampling, up to 262K hybrid SWA + Q4 KV context, and zero-VRAM on-demand 6-bpw EXL3 vision.
 - **v2.1.0 ([Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B), `Qwen4-35B-A3B` EXL3):** Mixed-precision EXL3 MoE kernels, 1024-token INT8 wide prefill, up to 128K Q4 KV with QSA sparse indexing, optional DFlash2 8-token block drafter (with `M_VER=3` MTP fallback and Qwen `1207` `mtp6` override support), and lazy vision with 128-image LRU caching.
-- **v1.x — [Ember-2-Mini](https://huggingface.co/Kryzern/Ember-2-Mini-GGUF) (`Inkling-2-Mini` GGUF):** `IQ4_NL` DFlash2 speculative decoding, static 128K context on 16 GB, and `0.3s` native vision.
+- **v1.x ([Ember-2-Mini](https://huggingface.co/Kryzern/Ember-2-Mini-GGUF), `Inkling-2-Mini` GGUF):** `IQ4_NL` DFlash2 speculative decoding, static 128K context on 16 GB, and `0.3s` native vision.
+
+---
+
+## Ember-Glimmer-1.5-30B (`Muse-Glimmer-1.5-30B` EXL3) on RTX 5070 Ti (16 GB Windows)
+
+### v2.2.0: Dense 30B EXL3 engine, 16-node DFlash-2 tree, and zero-VRAM 6-bpw vision
+
+Ember v2.2.0 adds full native support for Meta's dense `Muse-Glimmer-1.5-30B` (52 layers, 3:1 sliding-window and global NoPE attention) alongside a `12.85 GiB` (`4.06 bpw`) sensitivity-mixed EXL3 checkpoint (`Ember-Glimmer-1.5-30B`) built from [spiritbuun's EXL3-KFC rungs](https://huggingface.co/spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw) and paired with [Honkware's `2.8 bpw` DFlash-2 assistant](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-2.8bpw).
+
+Single-stream benchmarks on an RTX 5070 Ti (16 GB Windows, PCIe Gen3 x16, 128K to 262K context):
+
+| Benchmark | `Ember-Glimmer-1.5-30B` (`4.06 bpw`, `12.85 GiB`) | `kfc-3.35` Turbo (`3.35 bpw`, `10.79 GiB`) |
+|---|---:|---:|
+| Decode, code avg (768t greedy, `1b_r24`) | **304.5 tok/s** | **310.5 tok/s** |
+| Decode, overall avg (768t greedy, `1b_r24` / `6b`) | **275.4 / 267.2 tok/s** | **283.7 tok/s** |
+| Decode, lossless stochastic `top_p=0.95` | **250.3 to 255.7 tok/s** | N/A |
+| Live coding runs (Three.js / Python RB-Tree) | **395.0 / 371.2 tok/s** | N/A |
+| Prefill (wide, 256 / 2K / 32K / 120K) | **4,082 / 3,804 / 3,310 / 2,606 tok/s** | **3,478 / 3,273 / 2,580 tok/s** |
+| Long-context decode (120K / 250K, 100% needle recall) | **166.8 to 168.4 / 61.2 tok/s** | **363.4 / 230.0 tok/s** *(pure VRAM)* |
+| 6-bpw EXL3 Vision (`4,000` patches / `1,000` img tok) | **1.18 s, 0.00 GiB VRAM retained** | **1.18 s, 0.00 GiB VRAM retained** |
+
+#### Fidelity directly against Meta's 60 GB BF16 weights
+
+Scored directly against the unquantized `meta-models/Muse-Glimmer-1.5-30B` BF16 checkpoint on an unseen 4,155-token 11-domain holdout (`EMBER_CTX=8192`):
+
+- **Unseen 11-domain holdout vs real BF16:** **`0.0265` Mean KLD**, **`0.00059` Median KLD**, **`95.4%` Top-1 agreement**, `2.45%` confident flips (`>0.25`), `0.0417` `top_p=0.95` TV.
+- **Code and math domains vs real BF16:** **`0.0019 to 0.0113` Mean KLD** and **`97.7% to 99.8%` Top-1** (`code_py = 0.00188` / `99.8%`, `code_threejs = 0.00513` / `98.7%`, `code_cpp_simd = 0.00547` / `99.0%`).
+- **Same-harness unseen holdout vs `kfc-5.10`:** **`0.0217` KLD** (`-34.2%` lower KLD than `honk-hq-4.0` at `0.0329`, and edges out full `13.73 GiB` `kfc-4.35` at `0.0219` while using `0.88 GiB` less VRAM).
+
+#### Quick start (`Ember-Glimmer-1.5-30B`)
+
+1. Download `glimmer_worker.exe`, `ember_glimmer_serve.py`, `ember_glimmer.bat`, and `SHA256SUMS.txt` from [Hugging Face](https://huggingface.co/Kryzern/ember-engine/tree/main).
+2. Download the model (includes bundled `model-vision-exl3.safetensors` for zero-VRAM vision):
+   ```bash
+   hf download Kryzern/Ember-Glimmer-1.5-30B --local-dir Ember-Glimmer-1.5-30B
+   ```
+3. Download the DFlash-2 assistant for speculative decoding:
+   ```bash
+   hf download Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-2.8bpw --local-dir Muse-Glimmer-1.5-30B-assistant-exl3-2.8bpw
+   ```
+4. Run:
+   ```cmd
+   ember_glimmer.bat .\Ember-Glimmer-1.5-30B
+   ```
+5. Point any OpenAI client (Pi, Open WebUI, Continue, Cline, curl) at `http://127.0.0.1:19125/v1`.
+
+Requirements: Windows 10/11, NVIDIA RTX 30/40/50 series or A100 (`sm_80`, `sm_86`, `sm_89`, `sm_120a` native cubins built in; tuned and tested on RTX 5070 Ti, 30/40/A100 untested on hardware) with CUDA 13 driver, 16 GB+ VRAM, 16 GB+ system RAM, Python 3.10+ (stdlib only; `pillow` optional for vision).
 
 ---
 
@@ -113,9 +161,13 @@ Same `14.0 GB` GGUF on an RTX 5070 Ti (16 GB Windows), single stream:
 Requires Visual Studio 2022+ (MSVC) and CUDA 13 toolkit (`nvcc` in `PATH`):
 
 ```cmd
+:: Ember-Glimmer-1.5-30B (Muse-Glimmer-1.5-30B EXL3 + DFlash-2 + Vision worker)
+src\glimmer\build_glimmer.cmd
+
 :: Ember-4-35B-A3B (Qwen4 EXL3 worker)
 src\qwen4\build_worker.cmd
 
 :: Ember-2-Mini (GGUF + DFlash2 server)
 apps\ember-serve\build_serve_multi.cmd
+```
 ```
