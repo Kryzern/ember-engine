@@ -144,7 +144,7 @@ struct GlimmerRunner {
     static constexpr int kNumVer       = 3;
     static constexpr int kCtxWidths[]  = {4, 8, 16};
     static constexpr int kNumCtx       = 3;
-    bool    fast_attn     = false;        // EMBER_ATTN_FAST=1: 1-part INT8/FP16 TC decode attention (2 CTAs/SM!)
+    bool    fast_attn     = true;         // 1-part INT8-QK/FP16-PV TC decode attention (EMBER_ATTN_FAST=0 for 2-part PRECISE)
     bool    round_queued = false;         // the round for (queued_tok, queued_pos) is already on the stream
     int32_t queued_tok   = 0;
     int     queued_pos   = 0;
@@ -170,8 +170,8 @@ struct GlimmerRunner {
 
     int sm_count = 70;
 
-    // Left free by the KV cache: 200 MiB of headroom for WDDM + 40 MiB for CUDA graphs (prevents 0.02 GiB DWM fluctuations)
-    static constexpr size_t kVramReserve = 240ull << 20;
+    // Left free by the KV cache: 260 MiB headroom for WDDM + 40 MiB for CUDA graphs (guarantees >=0.14 GiB free across runs)
+    static constexpr size_t kVramReserve = 300ull << 20;
 
     static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
     static constexpr int    kXsRows = 5 * kXs13;

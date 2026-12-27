@@ -392,8 +392,16 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     __shared__ __align__(8) uint32_t sv[2][16 * kTcPad]; // [dim >> 3][dim & 7][t][2], two keys per word
 
     __shared__ __align__(16) float ssc[2][FULL ? 16 : 1][8]; // {ks[4], vs[4]} per key
+    __shared__ uint32_t s_leads;
+    __shared__ int      s_lead[8];
+    if constexpr (TREE) {
+        if (threadIdx.x == 0) { s_leads = leads; }
+        if (lane == 0 && warp < 8) s_lead[warp] = my_lead;
+        __syncthreads();
+    }
 
-    uint32_t q[8][4], ql[PRECISE ? 8 : 1][4]; // Q8: q[group * 2 + {k 0-15, k 16-31}][{0, 1}]
+    uint32_t q[8][Q8 ? 2 : 4];                // Q8: q[group * 2 + {k 0-15, k 16-31}][{0, 1}]
+    uint32_t ql[PRECISE ? 8 : 1][PRECISE ? 4 : 1];
     float qs[Q8 ? 4 : 1][2];                  // Q8: scale per 32 dims of heads g, g + 8
     if (active) {
         const float* qa = a.q + (size_t)row * kQDim + (kh * 16 + grp) * kHeadDim + t4 * 2;
@@ -449,8 +457,8 @@ void gl_attn_tc_kernel(GlAttnTc a) {
         if constexpr (FULL) {
             const size_t at = (size_t)p * kKvHeads + kh;
             const GlFullKv::Side& kv = a.full.at(p);
-            rk.x = __ldg(kv.kq + at * 16 + word);
-            rv.x = __ldg(kv.vq + at * 16 + word);
+            rk.x = gl_ldg_ef_u32(kv.kq + at * 16 + word);
+            rv.x = gl_ldg_ef_u32(kv.vq + at * 16 + word);
             rk.y = __ldg(reinterpret_cast<const uint16_t*>(kv.ks) + at * 4 + (word >> 2));
             rv.y = __ldg(reinterpret_cast<const uint16_t*>(kv.vs) + at * 4 + (word >> 2));
         } else {
@@ -515,13 +523,13 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     struct Item { int tile, lead; };
     const int tile_end = last >> 4;
     auto from_tile = [&](int t) -> Item {
-        if constexpr (TREE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(leads) - 1}; }
+        if constexpr (TREE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(s_leads) - 1}; }
         return {t, -1};
     };
     auto after = [&](const Item& i) -> Item {
         if constexpr (TREE) {
             if (i.lead >= 0) {
-                const uint32_t rest = leads & (0xfffffffeu << (i.lead - row0));
+                const uint32_t rest = s_leads & (0xfffffffeu << (i.lead - row0));
                 if (rest) return {i.tile, row0 + __ffs(rest) - 1};
             }
         }
@@ -540,7 +548,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     if (item[0].tile <= tile_end) park(0, ahead[0]);
     for (; item[0].tile <= tile_end; buf ^= 1) {
         const int  tile = item[0].tile;
-        const bool mine = active && (item[0].lead < 0 || item[0].lead == my_lead), more = item[1].tile <= tile_end;
+        const bool mine = active && (item[0].lead < 0 || !TREE || item[0].lead == s_lead[warp]), more = item[1].tile <= tile_end;
         #pragma unroll
         for (int i = 0; i + 1 < kAhead; ++i) ahead[i] = ahead[i + 1];
         if (item[kAhead].tile <= tile_end) ahead[kAhead - 1] = load(item[kAhead].tile, item[kAhead].lead);

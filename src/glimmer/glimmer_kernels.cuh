@@ -1089,57 +1089,67 @@ constexpr int kWideOcc = 2;
 constexpr int kWideNT  = kWideTok / 8;
 constexpr int kWidePP  = 2; // tile pairs (32 inputs each) per block sync
 
+__device__ __forceinline__ void gl_cpa16(void* smem_ptr, const void* gmem_ptr, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t s = (uint32_t)__cvta_generic_to_shared(smem_ptr);
+    int src = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem_ptr), "r"(src));
+#else
+    if (pred) *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+    else      *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+__device__ __forceinline__ void gl_cpa_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void gl_cpa_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
 template <int K_BITS, bool HALF>
 __device__ __forceinline__ void gl_wide_tiles(
     const GlWideJob& j, int tok0, int tn, int s0, int s1, // K segments [s0, s1)
-    uint4* sx,       // [2][kWidePP][kWideTok * 2]
-    uint32_t* ws,    // [2][8 warps][kWidePP * 2 tiles][64]
+    uint4* sx,       // [3][kWidePP][kWideTok * 2] (24 KB)
+    uint32_t* ws,    // [3][8 warps][kWidePP * 2 tiles][64] (24 KB)
     int (&c)[kWideNT][4]) {
     using Win = ember::exl3::Q4wWindow<K_BITS, HALF>;
-    constexpr int T = Win::tile_u32, NW = Win::NW, NTile = 2 * kWidePP;
+    constexpr int T = Win::tile_u32, NW = Win::NW, NTile = 2 * kWidePP, kStages = 3;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tid4 = lane & 3;
     const Win win(lane);
     const int tiles_n = j.N >> 4, steps = (s1 - s0) * (kQSeg / 32 / kWidePP);
     const uint32_t stride = (uint32_t)tiles_n * T;
     const uint32_t* g = j.trellis + ((size_t)s0 * (kQSeg / 16) * tiles_n + tn) * T;
     const uint4* x = reinterpret_cast<const uint4*>(j.xq + (size_t)(tok0 + (tid >> 1)) * j.K + s0 * kQSeg) + (tid & 1);
-    // Needed once per segment: parked in SMEM, because registers decide the speed of the loop.
-    __shared__ const float2* s_ratio[4];
-    if (tid < 4) s_ratio[tid] = reinterpret_cast<const float2*>(j.xs + (size_t)(j.K / kQSeg + s0) * kWideM + tok0) + tid;
+    const float2* ratio_base = reinterpret_cast<const float2*>(j.xs + (size_t)(j.K / kQSeg + s0) * kWideM + tok0) + tid4;
     ws += warp * NTile * 64;
 
-    uint2 w[NTile];
-    uint4 xn[kWidePP];
-    auto load = [&]() {
+    auto issue = [&](int buf, int st) {
+        const bool ok = st < steps;
+        uint32_t* wp = ws + buf * (8 * NTile * 64);
         #pragma unroll
         for (int t = 0; t < NTile; ++t) {
-            w[t] = make_uint2(0u, 0u);
-            if constexpr (T <= 32) { if (lane < T)     w[t].x = __ldg(g + lane); }
-            else                   { if (lane < T / 2) w[t]   = __ldg(reinterpret_cast<const uint2*>(g) + lane); }
+            if (lane < T / 4) gl_cpa16(wp + t * 64 + lane * 4, g + lane * 4, ok);
             g += stride;
         }
         #pragma unroll
-        for (int i = 0; i < kWidePP; ++i) xn[i] = __ldg(x + i * 2);
+        for (int i = 0; i < kWidePP; ++i)
+            gl_cpa16(&sx[(buf * kWidePP + i) * (kWideTok * 2) + tid], x + i * 2, ok);
         x += 2 * kWidePP;
+        gl_cpa_commit();
     };
-    auto park = [&](int buf) {
-        #pragma unroll
-        for (int t = 0; t < NTile; ++t) {
-            uint32_t* p = ws + buf * (8 * NTile * 64) + t * 64;
-            if constexpr (T <= 32) { if (lane < T)     p[lane] = w[t].x; }
-            else                   { if (lane < T / 2) reinterpret_cast<uint2*>(p)[lane] = w[t]; }
-        }
-        #pragma unroll
-        for (int i = 0; i < kWidePP; ++i) sx[(buf * kWidePP + i) * (kWideTok * 2) + tid] = xn[i];
-    };
-    load();
-    park(0);
+    issue(0, 0);
+    issue(1, 1);
     #pragma unroll 1
     for (int k = 0; k < steps; ++k) {
-        if (k + 1 < steps) load();
+        gl_cpa_wait<1>();
         __syncthreads();
+        issue((k + 2) % kStages, k + 2);
         if (k > 0 && (k & (kQSeg / 32 / kWidePP - 1)) == 0) {
-            const float2* ratio = s_ratio[tid4] + (size_t)(k / (kQSeg / 32 / kWidePP)) * (kWideM / 2);
+            const float2* ratio = ratio_base + (size_t)(k / (kQSeg / 32 / kWidePP)) * (kWideM / 2);
             #pragma unroll
             for (int t = 0; t < kWideNT; ++t) {
                 const float2 r = __ldg(ratio + t * 4);
@@ -1147,8 +1157,9 @@ __device__ __forceinline__ void gl_wide_tiles(
                 c[t][2] = __float2int_rn((float)c[t][2] * r.x); c[t][3] = __float2int_rn((float)c[t][3] * r.y);
             }
         }
-        const int buf = k & 1;
+        const int buf = k % kStages;
         const uint2* sb = reinterpret_cast<const uint2*>(sx + buf * kWidePP * (kWideTok * 2)) + group * 4 + tid4;
+        const uint32_t* wb = ws + buf * (8 * NTile * 64);
         #pragma unroll
         for (int i = 0; i < kWidePP; ++i) {
             uint32_t a[4];
@@ -1156,7 +1167,7 @@ __device__ __forceinline__ void gl_wide_tiles(
             for (int t = 0; t < 2; ++t) {
                 uint32_t q[NW];
                 #pragma unroll
-                for (int n = 0; n < NW; ++n) q[n] = ws[buf * (8 * NTile * 64) + (i * 2 + t) * 64 + win.at[n]];
+                for (int n = 0; n < NW; ++n) q[n] = wb[(i * 2 + t) * 64 + win.at[n]];
                 win.decode_s8(q, a[2 * t], a[2 * t + 1]);
             }
             #pragma unroll
@@ -1165,8 +1176,8 @@ __device__ __forceinline__ void gl_wide_tiles(
                 gl_mma_m16n8k32_s8(c[t], a[0], a[1], a[2], a[3], b.x, b.y);
             }
         }
-        if (k + 1 < steps) park(buf ^ 1);
     }
+    gl_cpa_wait<0>();
 }
 
 template <int NJ>
@@ -1175,8 +1186,8 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     constexpr int TT = kWideM / kWideTok;
     const int tok0 = (blockIdx.x % TT) * kWideTok, rows = *b.valid_rows;
     if (tok0 >= rows) return;
-    __shared__ uint4 sx[2 * kWidePP * kWideTok * 2];
-    __shared__ __align__(8) uint32_t ws[2 * 8 * kWidePP * 2 * 64];
+    __shared__ __align__(16) uint4 sx[3 * kWidePP * kWideTok * 2];
+    __shared__ __align__(16) uint32_t ws[3 * 8 * kWidePP * 2 * 64];
     auto locate = [&](int& split, int& tn) {
         int i = 0, blk;
         asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(blk)); // keep output pointers out of the tile loop's registers
