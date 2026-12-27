@@ -254,6 +254,25 @@ constexpr int kMmaOcc       = 3;                   // CTAs per SM, 80 registers 
 template <bool Q8> struct GlMmaIo        { using X = uint4; using D = float; static constexpr int kBytes = 2; };
 template <>        struct GlMmaIo<true>  { using X = uint2; using D = int;   static constexpr int kBytes = 1; };
 
+__device__ __forceinline__ uint32_t gl_ldg_ef_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::evict_first.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+__device__ __forceinline__ uint2 gl_ldg_ef_u2(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm volatile("ld.global.nc.L1::evict_first.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+#else
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+
 template <int K_BITS, bool HALF, int M_ROWS, int PASSES, bool Q8 = false>
 __device__ __forceinline__ void gl_exl3_tiles(
     const void* __restrict__     x_rot,
@@ -284,8 +303,8 @@ __device__ __forceinline__ void gl_exl3_tiles(
             for (int t = 0; t < 2; ++t) {
                 const uint32_t* gt = g + t * stride + c * T;
                 p.w[c][t] = make_uint2(0u, 0u);
-                if constexpr (T <= 32) { if (lane < T)     p.w[c][t].x = __ldg(gt + lane); }
-                else                   { if (lane < T / 2) p.w[c][t]   = __ldg(reinterpret_cast<const uint2*>(gt) + lane); }
+                if constexpr (T <= 32) { if (lane < T)     p.w[c][t].x = gl_ldg_ef_u32(gt + lane); }
+                else                   { if (lane < T / 2) p.w[c][t]   = gl_ldg_ef_u2(gt + lane * 2); }
             }
         }
         g += 2 * stride;
@@ -293,13 +312,6 @@ __device__ __forceinline__ void gl_exl3_tiles(
         for (int q = 0; q < PASSES; ++q) {
             p.x[q] = X{};
             if (q * 8 + group < M_ROWS) p.x[q] = __ldg(x + q * x_hi);
-        }
-        // One pair ahead in registers does not cover the loaded memory latency at low bit-widths or with two passes, so the
-        // pair behind it is requested into L2 (a hint only: running past the end of the range is harmless).
-        if constexpr (!Q8 && (HALF || PASSES > 1)) {
-            #pragma unroll
-            for (int t = 0; t < 2; ++t)
-                if (lane * 8 < C * T) asm volatile("prefetch.global.L2 [%0];" :: "l"(g + t * stride + lane * 8));
         }
         x += 4;
     };

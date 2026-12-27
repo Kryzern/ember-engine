@@ -1267,7 +1267,7 @@ struct GlimmerRunner {
         std::printf("KPROF wide W=%d ctx=2K (ms x52L): res_attn=%.2f qkvg=%.2f prep=%.2f swa=%.2f full=%.2f gate_rot=%.2f o=%.2f res_mlp=%.2f mlp_gu=%.2f swiglu=%.2f mlp_dn=%.2f | sum=%.2f\n",
                     kWideM, t_ra, t_qk, t_pr, t_sw, t_fu, t_gr, t_o, t_rm, t_gu, t_si, t_dn,
                     t_ra + t_qk + t_pr + t_sw + t_fu + t_gr + t_o + t_rm + t_gu + t_si + t_dn);
-        for (int ctx : {2048, 32768, 65536, 120000}) {
+        for (int ctx : {256, 512, 1024, 2048, 32768, 65536, 120000}) {
             if (ctx + kWideM > max_seq) break;
             const double w = bench_ms([&]() { at(ctx); launch_pass(ex_wide, ctx, kWideM); }, 3);
             const double g = bench_ms([&]() { at(ctx); launch_pass(ex_step1, ctx, 1); }, 3);
