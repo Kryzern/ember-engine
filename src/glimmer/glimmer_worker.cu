@@ -16,6 +16,7 @@
 #include "glimmer_kv.cuh"
 #include "glimmer_dflash2.cuh"
 #include "glimmer_lmq.cuh"
+#include "glimmer_vision.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -118,11 +119,13 @@ struct GlGenParams {
 };
 
 struct GlimmerRunner {
-    GlimmerExl3Model model;
-    GlimmerHybridKv  kv;
-    GlimmerDFlash2   df;
-    GlDraftLmQ       df_lmq;
-    int              df_lm_bits = -1;     // -1=auto (3-bit if full max_ctx KV + 560 MiB fit), 0=exact 6-bit, 2/3=force
+    std::string          model_dir_path;
+    GlimmerExl3Model     model;
+    GlimmerHybridKv      kv;
+    GlimmerDFlash2       df;
+    GlDraftLmQ           df_lmq;
+    GlimmerVisionEncoder vision;
+    int                  df_lm_bits = -1;     // -1=auto (3-bit if full max_ctx KV + 560 MiB fit), 0=exact 6-bit, 2/3=force
     int              df_lm_rescore = 0;   // EMBER_DF_LM_RESCORE: 0=off, 1..32=top_b 128-col blocks per slot rescored in exact EXL3
     int              split_gu_override = 0; // EMBER_SPLIT_GU: 0=auto(gl_pick_split), 1..4=force
 
@@ -237,16 +240,105 @@ struct GlimmerRunner {
     std::mt19937 rng{std::random_device{}()};
     bool         fixed_seed = false;
 
+    // Zero-VRAM multimodal image embedding storage (mapped pinned host RAM; fixed device pointer for CUDA graphs)
+    const uint16_t** d_img_ptr         = nullptr; // 8-byte device slot holding d_img_embs_mapped
+    uint16_t*        h_img_embs_pin    = nullptr;
+    const uint16_t*  d_img_embs_mapped = nullptr;
+    size_t           img_embs_cap_rows = 0;
+    size_t           img_embs_rows     = 0;
+    std::vector<std::string> pending_img_hashes;
+    std::vector<size_t>      pending_img_ntoks;
+    std::unordered_map<std::string, std::vector<uint16_t>> img_cache;
+    std::vector<std::string>                               img_cache_lru;
+
     // Host-RAM prefix snapshot for instant Turn 2+ restore
     struct PrefixSnapshot {
-        std::vector<int32_t> tokens;
-        int                  pos = 0;
-        std::vector<half>    swa_k, swa_v;
-        std::vector<uint8_t> full;           // see GlimmerHybridKv::copy_full
-        std::vector<uint8_t> df_kv;
-        int                  df_min_pos = 0;
+        std::vector<int32_t>     tokens;
+        std::vector<std::string> img_hashes;
+        int                      pos = 0;
+        std::vector<half>        swa_k, swa_v;
+        std::vector<uint8_t>     full;           // see GlimmerHybridKv::copy_full
+        std::vector<uint8_t>     df_kv;
+        int                      df_min_pos = 0;
     };
     PrefixSnapshot snap_prefill, snap_postgen;
+
+    void clear_images() {
+        pending_img_hashes.clear();
+        pending_img_ntoks.clear();
+        img_embs_rows = 0;
+    }
+
+    bool append_image_embs(const std::vector<uint16_t>& emb, const std::string& hash) {
+        const size_t nrows = emb.size() / kH;
+        if (nrows == 0 || emb.size() != nrows * kH) return false;
+        const size_t need = img_embs_rows + nrows;
+        if (need > img_embs_cap_rows) {
+            const size_t new_cap = std::max(need, std::max<size_t>(2048, img_embs_cap_rows * 2));
+            uint16_t* new_h = nullptr;
+            if (cudaHostAlloc(&new_h, new_cap * kH * sizeof(uint16_t), cudaHostAllocMapped) != cudaSuccess) return false;
+            if (h_img_embs_pin && img_embs_rows > 0) {
+                std::memcpy(new_h, h_img_embs_pin, img_embs_rows * kH * sizeof(uint16_t));
+            }
+            if (h_img_embs_pin) cudaFreeHost(h_img_embs_pin);
+            h_img_embs_pin = new_h;
+            void* dp = nullptr;
+            cudaHostGetDevicePointer(&dp, h_img_embs_pin, 0);
+            d_img_embs_mapped = static_cast<const uint16_t*>(dp);
+            img_embs_cap_rows = new_cap;
+            cudaMemcpyAsync(d_img_ptr, &d_img_embs_mapped, sizeof(const uint16_t*), cudaMemcpyHostToDevice, stream);
+            cudaStreamSynchronize(stream);
+        }
+        std::memcpy(h_img_embs_pin + img_embs_rows * kH, emb.data(), emb.size() * sizeof(uint16_t));
+        img_embs_rows += nrows;
+        pending_img_hashes.push_back(hash);
+        pending_img_ntoks.push_back(nrows);
+        return true;
+    }
+
+    int encode_image_file(int H, int W, const std::string& path, const std::string& hash) {
+        if (!hash.empty()) {
+            auto it = img_cache.find(hash);
+            if (it != img_cache.end()) {
+                if (!append_image_embs(it->second, hash)) return -1;
+                return (int)(it->second.size() / kH);
+            }
+        }
+        const size_t nfloats = (size_t)3 * H * W;
+        std::vector<float> rgb(nfloats);
+        std::ifstream f(path, std::ios::binary);
+        if (!f.read(reinterpret_cast<char*>(rgb.data()), (std::streamsize)(nfloats * sizeof(float)))) {
+            std::fprintf(stderr, "[GLIMMER-VISION] Failed to read raw RGB file %s (%dx%d)\n", path.c_str(), W, H);
+            return -1;
+        }
+        cudaStreamSynchronize(stream); // ensure d_overlay is idle before staging vision weights
+        std::vector<uint16_t> emb;
+        if (!vision.encode_image(model_dir_path, rgb.data(), H, W, d_overlay, overlay_floats() * sizeof(float), emb, stream)) {
+            return -1;
+        }
+        if (!hash.empty()) {
+            if (img_cache_lru.size() >= 16) {
+                img_cache.erase(img_cache_lru.front());
+                img_cache_lru.erase(img_cache_lru.begin());
+            }
+            img_cache[hash] = emb;
+            img_cache_lru.push_back(hash);
+        }
+        if (!append_image_embs(emb, hash)) return -1;
+        return (int)(emb.size() / kH);
+    }
+
+    std::vector<std::string> img_hashes_in_prefix(const std::vector<int32_t>& toks) const {
+        size_t pads = 0;
+        for (int32_t t : toks) if (t == kImagePatchTok) ++pads;
+        std::vector<std::string> out;
+        size_t rows = 0;
+        for (size_t k = 0; k < pending_img_hashes.size() && rows < pads; ++k) {
+            rows += pending_img_ntoks[k];
+            out.push_back(pending_img_hashes[k]);
+        }
+        return (rows == pads) ? out : std::vector<std::string>{};
+    }
 
     template <typename T> bool dev_alloc(T*& p, size_t n) {
         if (cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) return false;
@@ -308,6 +400,7 @@ struct GlimmerRunner {
             std::seed_seq ss{rd(), rd(), rd(), rd(), (uint32_t)ns, (uint32_t)(ns >> 32)};
             rng.seed(ss);
         }
+        model_dir_path = model_dir;
         max_seq = (max_ctx + 15) & ~15; // attention reads whole 16-key tiles
         if (!load_glimmer_exl3_model(model_dir, model)) return false;
         cudaStreamCreate(&stream);
@@ -400,7 +493,8 @@ struct GlimmerRunner {
             dev_alloc(d_df_toks,  kMaxVer) &&
             dev_alloc(d_tree,     1) &&
             dev_alloc(d_row_map,  kTreeDepth) &&
-            dev_alloc(d_draft,    1);
+            dev_alloc(d_draft,    1) &&
+            dev_alloc(d_img_ptr,  1);
         if (ok) bind_overlay();
         // DFlash2 scratch lives in the front of the overlay: never live across graphs, and disjoint from d_logits_m
         if (ok && use_df) ok = dev_alloc(d_taps_m, std::max((size_t)kMaxVer * kDfTapDim, (size_t)kWideM * kDfH)) &&
@@ -593,7 +687,7 @@ struct GlimmerRunner {
     void record_forward_m() {
         static_assert(DO_HEAD, "decode/verify graphs always end in lm_head");
         const uint16_t* embd_dev = static_cast<const uint16_t*>(model.d_embd_mapped);
-        gl_embed_norm_kernel<<<M, 256, 0, stream>>>(embd_dev, d_toks, d_h_m, nullptr);
+        gl_embed_norm_kernel<<<M, 256, 0, stream>>>(embd_dev, d_toks, d_h_m, nullptr, d_img_ptr);
         stage_layer(0);
 
         const Exl3Linear* prev = nullptr; // projection whose partials the next residual step consumes
@@ -709,7 +803,7 @@ struct GlimmerRunner {
 
     template <bool DO_TAPS>
     void record_wide_prefill() {
-        gl_embed_norm_kernel<<<kWideM, 256, 0, stream>>>(static_cast<const uint16_t*>(model.d_embd_mapped), d_toks, d_h_m, d_valid);
+        gl_embed_norm_kernel<<<kWideM, 256, 0, stream>>>(static_cast<const uint16_t*>(model.d_embd_mapped), d_toks, d_h_m, d_valid, d_img_ptr);
         stage_layer(0);
         const Exl3Linear* prev = nullptr;
         const uint16_t* prev_norm = nullptr;
@@ -864,8 +958,9 @@ struct GlimmerRunner {
     void save_snapshot(PrefixSnapshot& snap, const std::vector<int32_t>& tokens) {
         if (pos <= 0 || tokens.empty()) return;
         cudaStreamSynchronize(stream);
-        snap.tokens = tokens;
-        snap.pos    = pos;
+        snap.tokens     = tokens;
+        snap.img_hashes = img_hashes_in_prefix(tokens);
+        snap.pos        = pos;
 
         const size_t swa_n = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
         snap.swa_k.resize(swa_n);
@@ -884,17 +979,29 @@ struct GlimmerRunner {
         }
     }
 
-    size_t try_restore_prefix(const std::vector<int32_t>& prompt) {
+    size_t try_restore_prefix(const std::vector<int32_t>& prompt, size_t& img_rows_done) {
+        img_rows_done = 0;
         const PrefixSnapshot* best = nullptr;
         size_t best_len = 0;
         for (const PrefixSnapshot* cand : {&snap_postgen, &snap_prefill}) {
             if (cand->pos <= 0 || cand->tokens.size() >= prompt.size()) continue;
+            size_t pads = 0;
+            for (int32_t t : cand->tokens) if (t == kImagePatchTok) ++pads;
+            if (cand->img_hashes.size() > pending_img_hashes.size()) continue;
+            size_t rows = 0;
+            bool img_ok = true;
+            for (size_t k = 0; k < cand->img_hashes.size(); ++k) {
+                if (cand->img_hashes[k] != pending_img_hashes[k]) { img_ok = false; break; }
+                rows += pending_img_ntoks[k];
+            }
+            if (!img_ok || rows != pads) continue;
             size_t n = cand->tokens.size();
             if (std::equal(cand->tokens.begin(), cand->tokens.end(), prompt.begin())) {
                 if (n > best_len) { best = cand; best_len = n; }
             }
         }
         if (!best || best_len < 32) return 0;
+        for (size_t k = 0; k < best->img_hashes.size(); ++k) img_rows_done += pending_img_ntoks[k];
 
         cudaStreamSynchronize(stream); // copy_full writes mapped host memory directly
         pos = best->pos;
@@ -929,14 +1036,22 @@ struct GlimmerRunner {
     // Prefill prompt[pi .. end), leave the last row's logits in d_logits_m[0] and return its greedy token.
     // Everything but the last 2 tokens runs in kWideM-row INT8 chunks; those 2 run in FP16. With DFlash2, the chunks that
     // reach into its 2048-token window also fill the drafter's K/V rings.
-    int32_t prefill_prompt_exact(const std::vector<int32_t>& prompt, size_t pi) {
-        const size_t total = prompt.size(), bulk_end = (total > 2) ? (total - 2) : 0;
+    int32_t prefill_prompt_exact(const std::vector<int32_t>& prompt, size_t pi, size_t img_cursor = 0) {
+        std::vector<int32_t> exec_prompt(prompt.begin(), prompt.end());
+        if (img_embs_rows > 0) {
+            for (size_t i = pi; i < exec_prompt.size(); ++i) {
+                if (exec_prompt[i] == kImagePatchTok && img_cursor < img_embs_rows) {
+                    exec_prompt[i] = -(int32_t)(img_cursor++ + 1);
+                }
+            }
+        }
+        const size_t total = exec_prompt.size(), bulk_end = (total > 2) ? (total - 2) : 0;
         const size_t df_warm_start = (use_df && total > (size_t)kDfWindow) ? (total - kDfWindow) : pi;
         if (use_df && pi == 0) df.set_min_pos((int)df_warm_start, stream);
 
         while (pi < bulk_end) {
             const int n = (int)std::min<size_t>(kWideM, bulk_end - pi);
-            cudaMemcpyAsync(d_toks, &prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_toks, &exec_prompt[pi], (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
             cudaMemcpyAsync(d_valid, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
             launch_pass(use_df && pi + n > df_warm_start ? ex_wide_tap : ex_wide, pos, n);
             pi += n;
@@ -944,6 +1059,7 @@ struct GlimmerRunner {
         }
 
         // Save prefill prefix snapshot right before the final tokens if the prompt is long enough
+        // (uses original prompt IDs with kImagePatchTok so multi-turn prefix cache matches!)
         if (pi >= 64) {
             std::vector<int32_t> pfx(prompt.begin(), prompt.begin() + pi);
             save_snapshot(snap_prefill, pfx);
@@ -951,13 +1067,13 @@ struct GlimmerRunner {
 
         if (!use_df || total - pi != 2) {
             int32_t next_tok = 0;
-            for (; pi < total; ++pi) next_tok = step_token(prompt[pi]);
+            for (; pi < total; ++pi) next_tok = step_token(exec_prompt[pi]);
             return next_tok;
         }
 
         // Last 2 prompt tokens via ex_ver[0] (M=2): computes taps for BOTH tokens + exact logits for final token!
         const int p0 = pos;
-        int32_t tail2[2] = {prompt[total - 2], prompt[total - 1]};
+        int32_t tail2[2] = {exec_prompt[total - 2], exec_prompt[total - 1]};
         cudaMemcpyAsync(d_toks, tail2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         set_linear_tree();
         launch_pass(ex_ver[0], p0, 2);
@@ -1652,6 +1768,23 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (cmd == "CLEAR_IMGS") {
+            runner.clear_images();
+            std::printf("IMG_CLEARED\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd == "IMG") {
+            int H = 0, W = 0;
+            std::string path, hash;
+            iss >> H >> W >> path >> hash;
+            int n_tok = runner.encode_image_file(H, W, path, hash);
+            if (n_tok > 0) std::printf("IMG_OK %d\n", n_tok);
+            else           std::printf("IMG_ERR\n");
+            std::fflush(stdout);
+            continue;
+        }
+
         if (cmd == "GEN" || cmd == "GENS" || cmd == "GENX") {
             int max_new = 256;
             ember::glimmer::GlGenParams g;
@@ -1668,10 +1801,11 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            size_t pi = runner.try_restore_prefix(prompt);
+            size_t img_cursor = 0;
+            size_t pi = runner.try_restore_prefix(prompt, img_cursor);
             if (pi == 0) runner.reset();
 
-            int32_t next_tok = runner.prefill_prompt_exact(prompt, pi);
+            int32_t next_tok = runner.prefill_prompt_exact(prompt, pi, img_cursor);
 
             if (g.penalties()) {
                 cudaMemsetAsync(runner.d_last, 0xff, (size_t)ember::glimmer::kVocab * sizeof(int), runner.stream);

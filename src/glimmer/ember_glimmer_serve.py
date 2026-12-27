@@ -10,19 +10,32 @@ backed by native CUDA glimmer_worker.exe with:
 """
 
 import argparse
+import base64
 import datetime
+import hashlib
 import html
 import http.server
+import io
+import itertools
 import json
+import math
 import os
 import re
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
+
+try:
+    from PIL import Image as _PILImage
+    import numpy as _np
+except ImportError:
+    _PILImage = None
+    _np = None
 
 
 # -----------------------------------------------------------------------------
@@ -326,7 +339,24 @@ def _esc_attr(val) -> str:
     )
 
 
-def _render_content(content) -> str:
+def _extract_image_url(part: dict) -> str:
+    url = part.get("image_url") or part.get("url") or ""
+    if isinstance(url, dict):
+        url = url.get("url", "")
+    if not url and isinstance(part.get("source"), dict):
+        src = part["source"]
+        if src.get("data"):
+            mt = src.get("media_type", "image/png")
+            url = f"data:{mt};base64,{src['data']}"
+        elif src.get("url"):
+            url = src["url"]
+    if not url and isinstance(part.get("data"), str):
+        mt = part.get("mimeType") or part.get("media_type") or "image/png"
+        url = f"data:{mt};base64,{part['data']}"
+    return str(url or "")
+
+
+def _render_content(content, on_image=None) -> str:
     if isinstance(content, str):
         return _esc(content)
     if content is None:
@@ -337,7 +367,11 @@ def _render_content(content) -> str:
             continue
         pt = part.get("type", "")
         if pt in ("image", "input_image", "image_url"):
-            out.append("<|patch|>")
+            n_tok = on_image(_extract_image_url(part)) if on_image is not None else 0
+            if n_tok > 0:
+                out.append("<|image_start|>" + ("<|patch|>" * n_tok) + "<|image_end|>")
+            else:
+                out.append("<|patch|>")
         elif pt in ("video", "input_video", "video_url"):
             out.append("<|video|>")
         elif pt in ("text", "input_text", "output_text"):
@@ -474,6 +508,7 @@ def render_glimmer_chat(
     response_format: dict | None = None,
     current_date: str | None = None,
     add_generation_prompt: bool = True,
+    on_image=None,
 ) -> str:
     eff_key = str(reasoning_effort or "high").lower()
     strength = REASONING_EFFORT_MAP.get(eff_key, 256)
@@ -484,7 +519,7 @@ def render_glimmer_chat(
     rest = list(messages)
     if rest and rest[0].get("role") in ("system", "developer"):
         instructions = (
-            _render_content(rest[0].get("content"))
+            _render_content(rest[0].get("content"), on_image=on_image)
             .replace("Reasoning effort", "Reasoning strength")
             .replace("Reasoning Effort", "Reasoning Strength")
             .replace("reasoning effort", "reasoning strength")
@@ -522,9 +557,9 @@ def render_glimmer_chat(
         end_token = "<|eom|>" if same_next else "<|eot|>"
 
         if role in ("system", "developer"):
-            out.append(f"<|start|>{role}<|message|>{_render_content(msg.get('content'))}<|eot|>")
+            out.append(f"<|start|>{role}<|message|>{_render_content(msg.get('content'), on_image=on_image)}<|eot|>")
         elif role == "user":
-            out.append(f"<|start|>user<|message|>{_render_content(msg.get('content'))}<|eot|>")
+            out.append(f"<|start|>user<|message|>{_render_content(msg.get('content'), on_image=on_image)}<|eot|>")
         elif role == "tool":
             tname = msg.get("name")
             if not tname:
@@ -536,13 +571,13 @@ def render_glimmer_chat(
                 tname = tname or tcid or "tool"
             out.append(
                 f'<|start|>tool {_esc_header(tname)}<|message|><tool_output name="{_esc_attr(tname)}">\n'
-                f"{_render_content(msg.get('content'))}\n</tool_output><|eot|>"
+                f"{_render_content(msg.get('content'), on_image=on_image)}\n</tool_output><|eot|>"
             )
         elif role == "assistant":
             reasoning = msg.get("reasoning_content") or msg.get("reasoning")
             if reasoning:
                 out.append(f"<|start|>assistant to=self<|message|>{_esc(reasoning)}<|eom|>")
-            body = _render_content(msg.get("content"))
+            body = _render_content(msg.get("content"), on_image=on_image)
             tcs = msg.get("tool_calls") or []
             if tcs:
                 if body:
@@ -613,11 +648,91 @@ def parse_atem_tool_calls(body: str, tools: list | None = None) -> list[dict]:
 # -----------------------------------------------------------------------------
 # Native CUDA glimmer_worker.exe Process Bridge
 # -----------------------------------------------------------------------------
+def _muse_smart_resize(width: int, height: int, patch_size: int = 28, max_tokens: int = 1024) -> tuple[int, int]:
+    """Exact match to MuseGlimmerImageProcessor.smart_resize (returns (new_width, new_height))."""
+    ideal_h = height / patch_size
+    ideal_w = width / patch_size
+    ratio = ideal_w / ideal_h if ideal_h > 0 else 1.0
+    if ideal_h * ideal_w > max_tokens:
+        ideal_h = (max_tokens / ratio) ** 0.5
+        ideal_w = ideal_h * ratio
+    cands = list(set(itertools.product(
+        [math.floor(ideal_h), math.ceil(ideal_h)],
+        [math.floor(ideal_w), math.ceil(ideal_w)],
+    )))
+    cands = [(ph, pw) for ph, pw in cands if ph >= 1 and pw >= 1 and ph * pw <= max_tokens]
+    if not cands:
+        cands = [(max(1, round(ideal_h)), max(1, round(ideal_w)))]
+    ph, pw = min(cands, key=lambda g: abs(g[0] / g[1] - height / width))
+    return pw * patch_size, ph * patch_size
+
+
 class GlimmerWorkerBridge:
     def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
         self.lock = threading.Lock()
+        self.req_lock = threading.Lock()
         self.args = (worker_exe, model_dir, max_ctx)
         self._launch()
+
+    def clear_images(self):
+        with self.lock:
+            self.ensure_alive()
+            self.proc.stdin.write("CLEAR_IMGS\n")
+            self.proc.stdin.flush()
+            for line in self.proc.stdout:
+                if line.strip() == "IMG_CLEARED":
+                    break
+
+    def encode_image_url(self, url: str) -> int:
+        if _PILImage is None or _np is None or not url:
+            return 0
+        try:
+            raw_bytes = None
+            if url.startswith("data:"):
+                b64 = url.split(",", 1)[1]
+                raw_bytes = base64.b64decode(b64)
+                img = _PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
+            elif os.path.exists(url):
+                raw_bytes = open(url, "rb").read()
+                img = _PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
+            else:
+                return 0
+
+            max_toks = int(os.environ.get("EMBER_IMG_MAX_TOKENS", "1024"))
+            max_toks = max(16, min(4096, max_toks))
+            nw, nh = _muse_smart_resize(img.width, img.height, patch_size=28, max_tokens=max_toks)
+            if (nw, nh) != img.size:
+                img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+
+            arr = _np.asarray(img, dtype=_np.float32)
+            arr = (arr * (1.0 / 255.0) - 0.5) * 2.0
+            arr = _np.ascontiguousarray(arr.transpose(2, 0, 1))
+            h_key = hashlib.sha256(raw_bytes + f"|{nw}x{nh}".encode()).hexdigest()[:16]
+
+            tmp_path = os.path.join(tempfile.gettempdir(), f"glimmer_img_{uuid.uuid4().hex[:8]}.bin")
+            arr.tofile(tmp_path)
+            try:
+                with self.lock:
+                    self.ensure_alive()
+                    self.proc.stdin.write(f"IMG {nh} {nw} {tmp_path} {h_key}\n")
+                    self.proc.stdin.flush()
+                    for line in self.proc.stdout:
+                        s = line.strip()
+                        if s.startswith("IMG_OK "):
+                            n_tok = int(s.split()[1])
+                            print(f"[IMG] {img.width}x{img.height} -> {n_tok} tokens (hash={h_key})", flush=True)
+                            return n_tok
+                        if s == "IMG_ERR":
+                            print("[IMG] worker failed to encode image", flush=True)
+                            return 0
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        except Exception as e:
+            print(f"[IMG] encode_image_url error: {e}", flush=True)
+        return 0
 
     def ensure_alive(self):
         rc = self.proc.poll()
@@ -880,108 +995,119 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
             pres_pen = float(req.get("presence_penalty", 0.0))
             response_format = req.get("response_format")
 
-            prompt_text = render_glimmer_chat(
-                messages=messages,
-                tools=tools,
-                reasoning_effort=reasoning_effort,
-                response_format=response_format,
-            )
-            prompt_ids = tok.encode_with_specials(prompt_text)
-            print(
-                f"[REQ] prompt={len(prompt_ids)} max_tokens={max_tokens} temp={temperature} top_p={top_p} "
-                f"top_k={top_k} effort={reasoning_effort} tools={len(tools or [])}",
-                flush=True,
-            )
+            with worker.req_lock:
+                worker.clear_images()
+                n_imgs = 0
+                def _on_img(u: str) -> int:
+                    nonlocal n_imgs
+                    nt = worker.encode_image_url(u)
+                    if nt > 0:
+                        n_imgs += 1
+                    return nt
 
-            cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-            created = int(time.time())
+                prompt_text = render_glimmer_chat(
+                    messages=messages,
+                    tools=tools,
+                    reasoning_effort=reasoning_effort,
+                    response_format=response_format,
+                    on_image=_on_img,
+                )
+                prompt_ids = tok.encode_with_specials(prompt_text)
+                print(
+                    f"[REQ] prompt={len(prompt_ids)} max_tokens={max_tokens} temp={temperature} top_p={top_p} "
+                    f"top_k={top_k} effort={reasoning_effort} tools={len(tools or [])} imgs={n_imgs}",
+                    flush=True,
+                )
 
-            if stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Transfer-Encoding", "chunked")
-                self.send_header("Connection", "close")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
+                cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                created = int(time.time())
 
-                tc_count = 0
-                n_comp = 0
-                include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
-                try:
-                    init_chunk = {
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
-                    }
-                    self._write_sse_chunk(f"data: {json.dumps(init_chunk)}\n\n")
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
 
+                    tc_count = 0
+                    n_comp = 0
+                    include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
+                    try:
+                        init_chunk = {
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                        self._write_sse_chunk(f"data: {json.dumps(init_chunk)}\n\n")
+
+                        for (kind, payload), n_comp in guarded_glimmer_stream(
+                            worker, tok, prompt_ids, max_tokens, tools,
+                            temperature, top_p, top_k, rep_pen, pres_pen,
+                        ):
+                            if kind == "reasoning":
+                                delta = {"reasoning_content": payload}
+                            elif kind == "content":
+                                delta = {"content": payload}
+                            else:
+                                delta = {"tool_calls": [{
+                                    "index": tc_count,
+                                    "id": f"call_{uuid.uuid4().hex[:10]}",
+                                    "type": "function",
+                                    "function": payload,
+                                }]}
+                                tc_count += 1
+                            chunk = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                            }
+                            self._write_sse_chunk(f"data: {json.dumps(chunk)}\n\n")
+
+                        done_chunk = {
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tc_count > 0 else "stop"}],
+                        }
+                        self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
+                        if include_usage:
+                            usage_chunk = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                                "choices": [],
+                                "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
+                            }
+                            self._write_sse_chunk(f"data: {json.dumps(usage_chunk)}\n\n")
+                        self._write_sse_chunk("data: [DONE]\n\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                        pass
+                else:
+                    content_parts, think_parts, tool_calls = [], [], []
+                    n_comp = 0
                     for (kind, payload), n_comp in guarded_glimmer_stream(
                         worker, tok, prompt_ids, max_tokens, tools,
                         temperature, top_p, top_k, rep_pen, pres_pen,
                     ):
                         if kind == "reasoning":
-                            delta = {"reasoning_content": payload}
+                            think_parts.append(payload)
                         elif kind == "content":
-                            delta = {"content": payload}
+                            content_parts.append(payload)
                         else:
-                            delta = {"tool_calls": [{
-                                "index": tc_count,
+                            tool_calls.append({
                                 "id": f"call_{uuid.uuid4().hex[:10]}",
                                 "type": "function",
                                 "function": payload,
-                            }]}
-                            tc_count += 1
-                        chunk = {
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                        }
-                        self._write_sse_chunk(f"data: {json.dumps(chunk)}\n\n")
+                            })
 
-                    done_chunk = {
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tc_count > 0 else "stop"}],
-                    }
-                    self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
-                    if include_usage:
-                        usage_chunk = {
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                            "choices": [],
-                            "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
-                        }
-                        self._write_sse_chunk(f"data: {json.dumps(usage_chunk)}\n\n")
-                    self._write_sse_chunk("data: [DONE]\n\n")
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-                    pass
-            else:
-                content_parts, think_parts, tool_calls = [], [], []
-                n_comp = 0
-                for (kind, payload), n_comp in guarded_glimmer_stream(
-                    worker, tok, prompt_ids, max_tokens, tools,
-                    temperature, top_p, top_k, rep_pen, pres_pen,
-                ):
-                    if kind == "reasoning":
-                        think_parts.append(payload)
-                    elif kind == "content":
-                        content_parts.append(payload)
-                    else:
-                        tool_calls.append({
-                            "id": f"call_{uuid.uuid4().hex[:10]}",
-                            "type": "function",
-                            "function": payload,
-                        })
-
-                msg: dict = {"role": "assistant", "content": "".join(content_parts) or None}
-                if think_parts:
-                    msg["reasoning_content"] = "".join(think_parts)
-                if tool_calls:
-                    msg["tool_calls"] = tool_calls
-                self._send_json(200, {
-                    "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                    "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if tool_calls else "stop"}],
-                    "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
-                })
+                    msg: dict = {"role": "assistant", "content": "".join(content_parts) or None}
+                    if think_parts:
+                        msg["reasoning_content"] = "".join(think_parts)
+                    if tool_calls:
+                        msg["tool_calls"] = tool_calls
+                    self._send_json(200, {
+                        "id": cid, "object": "chat.completion", "created": created, "model": model_id,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                        "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
+                    })
 
     return Handler
 

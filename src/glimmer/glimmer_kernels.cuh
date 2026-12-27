@@ -176,17 +176,20 @@ __device__ __forceinline__ void gl_mma_m16n8k32_s8(
 //    Grid: M blocks, 256 threads (each thread processes 26 floats: 256 * 26 = 6656 exact!).
 // =============================================================================
 __global__ void gl_embed_norm_kernel(
-    const uint16_t* __restrict__ embd_mapped,
-    const int32_t* __restrict__  tok_ids,
-    float* __restrict__          h_out,
-    const int* __restrict__      valid_rows) {
+    const uint16_t* __restrict__        embd_mapped,
+    const int32_t* __restrict__         tok_ids,
+    float* __restrict__                 h_out,
+    const int* __restrict__             valid_rows,
+    const uint16_t* const* __restrict__ d_img_ptr = nullptr) {
     const int m = blockIdx.x;
     if (valid_rows && m >= *valid_rows) return;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int id   = tok_ids[m];
-    const uint16_t* row = embd_mapped + (size_t)id * kH;
+    const uint16_t* row = (id < 0 && d_img_ptr && *d_img_ptr)
+                        ? ((*d_img_ptr) + (size_t)(-id - 1) * kH)
+                        : (embd_mapped + (size_t)id * kH);
     float* out = h_out + (size_t)m * kH;
 
     float v[26];
