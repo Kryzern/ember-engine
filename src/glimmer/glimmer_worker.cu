@@ -170,8 +170,8 @@ struct GlimmerRunner {
 
     int sm_count = 70;
 
-    // Left free by the KV cache: 150 MiB of headroom for WDDM + 40 MiB for CUDA graphs (2 MiB each, half of them captured later)
-    static constexpr size_t kVramReserve = 190ull << 20;
+    // Left free by the KV cache: 200 MiB of headroom for WDDM + 40 MiB for CUDA graphs (prevents 0.02 GiB DWM fluctuations)
+    static constexpr size_t kVramReserve = 240ull << 20;
 
     static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
     static constexpr int    kXsRows = 5 * kXs13;
@@ -1350,6 +1350,112 @@ struct GlimmerRunner {
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         std::fflush(stdout);
     }
+
+    // Fine-grained DFlash-2 5L_block (ctx=256 & 2048) + per-round GPU vs wall timing
+    void profile_df_fine() {
+        if (!use_df) { std::printf("KPROF2 no df2\n"); std::fflush(stdout); return; }
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        auto bench_ms = [&](auto&& fn, int iters) -> double {
+            fn();
+            cudaStreamSynchronize(stream);
+            cudaEventRecord(e0, stream);
+            for (int i = 0; i < iters; ++i) fn();
+            cudaEventRecord(e1, stream);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+            return (double)ms / iters;
+        };
+        for (int ctx : {256, 2048}) {
+            reset();
+            std::vector<int32_t> warm(ctx, kBosToken);
+            prefill_prompt_exact(warm, 0);
+            const int p_save = pos;
+            cudaMemcpyAsync(d_df_pos, &p_save, sizeof(int), cudaMemcpyHostToDevice, stream);
+            GlDraftCtl ctl{df_beta, 0.0f, 0};
+            cudaMemcpyAsync(df.d_ctl, &ctl, sizeof(GlDraftCtl), cudaMemcpyHostToDevice, stream);
+            cudaStreamSynchronize(stream);
+
+            constexpr int B = kDfB;
+            const int sq = gl_pick_split(kDfQDim + 2 * kDfKvDim, sm_count), sg = gl_pick_split(2 * kDfI, sm_count, 2),
+                      sh = gl_pick_split(kDfH, sm_count), sd = std::max(sh, 3);
+            float* pk = df.part + (size_t)sq * B * kDfQDim;
+            float* pv = pk + (size_t)sq * B * kDfKvDim;
+            float* pu = df.part + (size_t)sg * B * kDfI;
+            const auto& l = df.L[0];
+            double t_emb = bench_ms([&](){ gl_df_embed_kernel<<<dim3(kDfH/256,B),256,0,stream>>>(static_cast<const uint16_t*>(model.d_embd_mapped), df.mask_emb, d_df_toks, df.h); }, 40);
+            double t_st1 = bench_ms([&](){ df.step(stream, &l.down, l.mbase, l.n1, nullptr, nullptr, nullptr, sd); }, 40) * 5;
+            double t_q8c = bench_ms([&](){ df.q8_mul<true>(stream, l.acoef, df.coef); }, 40) * 10;
+            double t_cv3 = bench_ms([&](){ gl_df_conv_rot_kernel<3><<<dim3(3*sq,B),256,0,stream>>>(GlDfConvRot<3>{df.x,df.coef,l.abase,{l.q.suh,l.k.suh,l.v.suh},{df.xq(0),df.xq(1),df.xq(2)},{df.xsc(0),df.xsc(1),df.xsc(2)},sq}); }, 40) * 5;
+            double t_qkv = bench_ms([&](){ GlExl3Batch<> b; b.add(l.q,df.xq(0),df.part,kDfH,kDfQDim,sq,df.xsc(0)); b.add(l.k,df.xq(1),pk,kDfH,kDfKvDim,sq,df.xsc(1)); b.add(l.v,df.xq(2),pv,kDfH,kDfKvDim,sq,df.xsc(2)); launch_gl_exl3_batch<B,true>(stream,b); }, 40) * 5;
+            double t_prp = bench_ms([&](){ gl_df_qkv_prep_kernel<<<dim3(kDfHeads+kDfKv,B),32,0,stream>>>(df.part,l.q.svh,l.qn,df.q,GlDfKv{pk,pv,l.k.svh,l.v.svh,l.kn,{l.kv}},sq,d_df_pos); }, 40) * 5;
+            double t_att = bench_ms([&](){ gl_df_attn8_kernel<<<kDfKv*kDfAttnSplit,128,0,stream>>>(df.q,GlDfRing{l.kv},df.po,df.pml,d_df_pos,df.d_min,df.is_causal); }, 40) * 5;
+            double t_mrg = bench_ms([&](){ gl_df_attn_merge_rot_kernel<<<dim3(sh,B),256,0,stream>>>(df.po,df.pml,l.o.suh,df.xq(0),df.xsc(0),sh); }, 40) * 5;
+            double t_o   = bench_ms([&](){ df.sub_mul(stream, l.o, kDfQDim, sh); }, 40) * 5;
+            double t_st2 = bench_ms([&](){ df.step(stream, &l.o, l.abase, l.n2, nullptr, nullptr, nullptr, sh); }, 40) * 5;
+            double t_cv2 = bench_ms([&](){ gl_df_conv_rot_kernel<2><<<dim3(2*sg,B),256,0,stream>>>(GlDfConvRot<2>{df.x,df.coef,l.mbase,{l.gate.suh,l.up.suh},{df.xq(0),df.xq(1)},{df.xsc(0),df.xsc(1)},sg}); }, 40) * 5;
+            double t_mgu = bench_ms([&](){ GlExl3Batch<> b; b.add(l.gate,df.xq(0),df.part,kDfH,kDfI,sg,df.xsc(0)); b.add(l.up,df.xq(1),pu,kDfH,kDfI,sg,df.xsc(1)); launch_gl_exl3_batch<B,true>(stream,b); }, 40) * 5;
+            double t_swi = bench_ms([&](){ gl_df_swiglu_rot_kernel<<<dim3(sd,B),256,0,stream>>>(df.part,pu,l.gate.svh,l.up.svh,l.down.suh,df.xq(0),df.xsc(0),sg,sd); }, 40) * 5;
+            double t_dn  = bench_ms([&](){ df.sub_mul(stream, l.down, kDfI, sd); }, 40) * 5;
+            double t_hp  = bench_ms([&](){ df.q8_mul<false>(stream, df.hp, df.hproj); }, 40);
+            double t_tot = bench_ms([&](){ record_df_block(); }, 30);
+            double t_all = bench_ms([&](){ cudaGraphLaunch(ex_df_draft, stream); }, 30);
+            double t_sel = bench_ms([&](){ record_df_select(); }, 30);
+            std::printf("KPROF2 DF ctx=%d: full_graph=%.3f | 5L_block=%.3f sel=%.3f | emb=%.3f st1=%.3f q8c=%.3f cv3=%.3f qkv=%.3f prp=%.3f att=%.3f mrg=%.3f o=%.3f st2=%.3f cv2=%.3f mgu=%.3f swi=%.3f dn=%.3f hp=%.3f | sum=%.3f\n",
+                        ctx, t_all, t_tot, t_sel, t_emb, t_st1, t_q8c, t_cv3, t_qkv, t_prp, t_att, t_mrg, t_o, t_st2, t_cv2, t_mgu, t_swi, t_dn, t_hp,
+                        t_emb+t_st1+t_q8c+t_cv3+t_qkv+t_prp+t_att+t_mrg+t_o+t_st2+t_cv2+t_mgu+t_swi+t_dn+t_hp);
+        }
+        // Per-round GPU vs wall timing on 40 rounds
+        reset();
+        std::vector<int32_t> p(16, kBosToken);
+        int32_t nxt = prefill_prompt_exact(p, 0);
+        GlGenParams gp;
+        double sum_wall = 0, sum_df = 0, sum_ver = 0, sum_ch = 0, sum_cc = 0;
+        cudaEvent_t ea, eb, ec, ed, ee;
+        cudaEventCreate(&ea); cudaEventCreate(&eb); cudaEventCreate(&ec); cudaEventCreate(&ed); cudaEventCreate(&ee);
+        int n_acc_sum = 0;
+        for (int r = 0; r < 40; ++r) {
+            auto tw0 = std::chrono::steady_clock::now();
+            const int p0 = pos;
+            GlDraftCtl ctl{df_beta, 0.0f, 0};
+            cudaEventRecord(ea, stream);
+            gl_begin_draft_kernel<<<1,1,0,stream>>>(d_df_toks, nxt, d_df_pos, p0, df.d_ctl, ctl);
+            cudaGraphLaunch(ex_df_draft, stream);
+            cudaMemcpyAsync(h_draft, d_draft, sizeof(GlDraft), cudaMemcpyDeviceToHost, stream);
+            cudaEventRecord(eb, stream);
+            cudaMemcpyAsync(d_toks, d_df_toks, 16 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+            launch_pass(ex_ver[2], p0, 16);
+            cudaEventRecord(ec, stream);
+            queue_choice(16, gp);
+            cudaEventRecord(ed, stream);
+            cudaStreamSynchronize(stream);
+            GlPath path; bool moved = false;
+            for (int cur = 0; cur >= 0;) {
+                const int k = path.n++; path.node[k] = (uint8_t)cur; moved |= cur != k;
+                nxt = h_pred_id[cur]; int nx = -1;
+                for (int m = cur + 1; m < 16 && nx < 0; ++m)
+                    if (h_draft->tree.depth[m] == k + 1 && h_draft->tree.anc[m][k] == cur && h_draft->toks[m] == nxt) nx = m;
+                cur = nx;
+            }
+            pos = p0 + path.n;
+            if (moved) gl_kv_compact_kernel<<<kLayers, 128, 0, stream>>>(GlCompact{kv.d_swa_k, kv.d_swa_v, kv.full(0), kv.full(1)}, path, p0);
+            commit_round(p0, path);
+            launch_df_ctx(path.n);
+            cudaEventRecord(ee, stream);
+            cudaStreamSynchronize(stream);
+            double tw1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+            float f1=0, f2=0, f3=0, f4=0;
+            cudaEventElapsedTime(&f1, ea, eb); cudaEventElapsedTime(&f2, eb, ec);
+            cudaEventElapsedTime(&f3, ec, ed); cudaEventElapsedTime(&f4, ed, ee);
+            if (r >= 5) { sum_wall += tw1; sum_df += f1; sum_ver += f2; sum_ch += f3; sum_cc += f4; n_acc_sum += path.n; }
+        }
+        std::printf("KPROF2 ROUND (35 avg): wall=%.3f ms | df=%.3f ver16=%.3f choice=%.3f ctx+cmp=%.3f | gpu_sum=%.3f wddm_gap=%.3f | avg_acc=%.2f\n",
+                    sum_wall/35, sum_df/35, sum_ver/35, sum_ch/35, sum_cc/35,
+                    (sum_df+sum_ver+sum_ch+sum_cc)/35, (sum_wall - (sum_df+sum_ver+sum_ch+sum_cc))/35, n_acc_sum/35.0);
+        cudaEventDestroy(ea); cudaEventDestroy(eb); cudaEventDestroy(ec); cudaEventDestroy(ed); cudaEventDestroy(ee);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        std::fflush(stdout);
+    }
 };
 
 } // namespace ember::glimmer
@@ -1384,6 +1490,10 @@ int main(int argc, char** argv) {
         }
         if (cmd == "KPROF") {
             runner.profile_kernels();
+            continue;
+        }
+        if (cmd == "KPROF2") {
+            runner.profile_df_fine();
             continue;
         }
 

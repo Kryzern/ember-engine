@@ -44,7 +44,7 @@ constexpr int   kDfWindow    = 2048;
 constexpr int   kDfRing      = kDfWindow + 2 * kDfB; // window + a rejected block + slack (slot = pos % kDfRing)
 constexpr int   kDfRank      = 256;
 constexpr int   kDfMask      = 201818;
-constexpr int   kDfAttnSplit = 2;    // one wave of 128 CTAs
+constexpr int   kDfAttnSplit = 8;    // 8 KV heads x 8 splits = 64 CTAs (1 wave on 70 SMs!)
 constexpr float kDfEps       = 1e-5f;
 constexpr float kDfTheta     = 500000.0f;
 
@@ -238,7 +238,12 @@ __global__ __launch_bounds__(256)
 void gl_df_conv_rot_kernel(GlDfConvRot<N_ROT> a) {
     __shared__ __align__(16) float buf[kDfRotBuf * 128];
     const int r = blockIdx.y, i = blockIdx.x / a.split, lane = threadIdx.x & 31;
-    const half* suh = a.suh[i];
+    // Select pointer via constant branches so nvcc never spills the param struct arrays to local memory.
+    const half* suh = a.suh[0];
+    int8_t*     xq  = a.xq[0];
+    float*      xs  = a.xs[0];
+    if constexpr (N_ROT > 1) { if (i == 1) { suh = a.suh[1]; xq = a.xq[1]; xs = a.xs[1]; } }
+    if constexpr (N_ROT > 2) { if (i == 2) { suh = a.suh[2]; xq = a.xq[2]; xs = a.xs[2]; } }
     gl_put_split_q8([&](int c, float (&v)[4]) {
         const int col = c * 128 + lane * 4;
         const float4* xr = reinterpret_cast<const float4*>(a.x + (size_t)r * kDfH + col);
@@ -246,7 +251,7 @@ void gl_df_conv_rot_kernel(GlDfConvRot<N_ROT> a) {
         const float4 y = gl_df_conv4(cur, prev, a.coef, a.base, r, col, 0);
         v[0] = y.x * su.x; v[1] = y.y * su.y; v[2] = y.z * su.z; v[3] = y.w * su.w;
         ember::exl3::warp_hadamard_128(v);
-    }, kDfH / 128, blockIdx.x % a.split, a.split, buf, a.xq[i], a.xs[i], kDfB, r);
+    }, kDfH / 128, blockIdx.x % a.split, a.split, buf, xq, xs, kDfB, r);
 }
 
 // silu(gate) * up -> INT8 down_proj input. Grid: dim3(split_out, kDfB), 256 threads.
@@ -370,10 +375,12 @@ void gl_df_ctx_rot_kernel(GlDfCtxRot a) {
         const float4 w = *reinterpret_cast<const float4*>(a.w + col(g));
         y[g][0] *= s * w.x; y[g][1] *= s * w.y; y[g][2] *= s * w.z; y[g][3] *= s * w.w;
     }
+    #pragma unroll
     for (int i = 0; i < 2 * kDfLayers; ++i) {
+        const half* suh_i = a.suh[i];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const float4 su = gl_load_h4(a.suh[i] + col(g));
+            const float4 su = gl_load_h4(suh_i + col(g));
             float v[4] = {y[g][0] * su.x, y[g][1] * su.y, y[g][2] * su.z, y[g][3] * su.w};
             ember::exl3::warp_hadamard_128(v);
             gl_store_xrot(a.rot + ((size_t)i * a.rows + r) * kDfH, col(g), v);
@@ -440,9 +447,12 @@ void gl_df_ctx_store_kernel(GlDfCtxKv a, int split, int rows, const int32_t* __r
     if (r < *valid_rows) gl_df_put_kv(a.l[blockIdx.z], split, rows, r, blockIdx.x, *d_pos + r);
 }
 
-// Sliding-window attention, 8 block rows per CTA (both halves of the block in one launch). Supports both
-// non-causal (bidirectional block, default) and causal. Grid: dim3(kDfHeads * kDfAttnSplit, 2), 256 threads.
-__global__ void gl_df_attn8_kernel(
+// Tensor Core sliding-window attention for DFlash-2 Q8_0 KV rings:
+//   8 KV heads x 4 Q heads x 16 block rows. Each warp owns 4 rows x 4 Q heads = 16 queries (one full m16n8k32 A tile),
+//   so 4 warps (128 threads) read each 16-key tile ONCE. Q*K^T uses INT8 m16n8k32, P*V uses FP16 m16n8k16.
+//   Grid: dim3(kDfKv * kDfAttnSplit, 1), 128 threads.
+__global__ __launch_bounds__(128, 4)
+void gl_df_attn8_kernel(
     const float* __restrict__   q,
     GlDfRing                    ring,
     float* __restrict__         part_o,
@@ -450,84 +460,176 @@ __global__ void gl_df_attn8_kernel(
     const int32_t* __restrict__ d_pos,
     const int32_t* __restrict__ d_min_pos,
     bool                        is_causal) {
-    const int row_off = blockIdx.y * 8;
     const int split = blockIdx.x % kDfAttnSplit;
-    const int h     = blockIdx.x / kDfAttnSplit;
-    const int kh    = h / (kDfHeads / kDfKv);
+    const int kh    = blockIdx.x / kDfAttnSplit;
     const int warp  = threadIdx.x >> 5;
     const int lane  = threadIdx.x & 31;
+    const int grp   = lane >> 2, t4 = lane & 3;
 
     const int pos  = *d_pos;
     const int last = pos + kDfB - 1;
     const int lo   = max(max(*d_min_pos, pos - (kDfWindow - 1)), 0);
-    constexpr float kScale = 0.08838834764831845f;
+    constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128)
+    constexpr float kLogP  = 6.931471805599453f;   // 1024x keeps P clear of FP16 subnormals
 
-    float4 qr[8], acc[8];
-    float  mx[8], ls[8];
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        qr[r]  = reinterpret_cast<const float4*>(q + (size_t)(row_off + r) * kDfQDim + h * kDfD)[lane];
-        acc[r] = make_float4(0, 0, 0, 0);
-        mx[r]  = -1e30f;
-        ls[r]  = 0.0f;
-    }
+    const int r0 = warp * 4 + (grp >> 2), r1 = r0 + 2;
+    const int h0 = kh * 4 + (grp & 3);
+    const int qp0 = pos + r0, qp1 = pos + r1;
 
-    for (int p = lo + split * 8 + warp; p <= last; p += 8 * kDfAttnSplit) {
-        const int slot = p % kDfRing;
-        auto load = [&](int side) {
-            const char4 w  = *reinterpret_cast<const char4*>(ring.q(side, slot, kh) + lane * 4);
-            const float sc = __half2float(ring.sc(side, slot, kh)[lane >> 3]);
-            return make_float4((float)w.x * sc, (float)w.y * sc, (float)w.z * sc, (float)w.w * sc);
-        };
-        const float4 k = load(0), v = load(1);
+    // Quantize Q fragment [16 queries, 128 dims] into INT8 per 32-dim group for m16n8k32
+    uint32_t qf[8][2];
+    float    qs[4][2];
+    {
+        const float* qa0 = q + (size_t)r0 * kDfQDim + h0 * kDfD + t4 * 4;
+        const float* qa1 = q + (size_t)r1 * kDfQDim + h0 * kDfD + t4 * 4;
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int qp = pos + row_off + r;
-            if (is_causal && p > qp) continue;
-            if (p <= qp - kDfWindow) continue;
-            const float s = gl_wsum(qr[r].x * k.x + qr[r].y * k.y + qr[r].z * k.z + qr[r].w * k.w) * kScale;
-            float w = 1.0f;
-            if (s > mx[r]) {
-                const float f = expf(mx[r] - s);
-                acc[r].x *= f; acc[r].y *= f; acc[r].z *= f; acc[r].w *= f;
-                ls[r] *= f; mx[r] = s;
-            } else {
-                w = expf(s - mx[r]);
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const float* qp = ri ? qa1 : qa0;
+                const float4 x = *reinterpret_cast<const float4*>(qp + g * 32);
+                const float4 y = *reinterpret_cast<const float4*>(qp + g * 32 + 16);
+                const float u[4] = {x.x, x.y, x.z, x.w}, w[4] = {y.x, y.y, y.z, y.w};
+                float mx = fmaxf(gl_amax4(u), gl_amax4(w));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2)), 1e-12f);
+                qs[g][ri] = mx * (kScale / 127.0f);
+                const float iq = 127.0f / mx;
+                uint32_t pu = 0u, pw = 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    pu |= (uint32_t)(__float2int_rn(u[i] * iq) & 255) << (i * 8);
+                    pw |= (uint32_t)(__float2int_rn(w[i] * iq) & 255) << (i * 8);
+                }
+                qf[g * 2][ri] = pu; qf[g * 2 + 1][ri] = pw;
             }
-            ls[r] += w;
-            acc[r].x += w * v.x; acc[r].y += w * v.y; acc[r].z += w * v.z; acc[r].w += w * v.w;
         }
     }
 
-    __shared__ float  sm[8][8], sl[8][8];
-    __shared__ float4 sa[8][32];
-    if (lane == 0) {
+    __shared__ __align__(8) uint32_t s_k[16][34];    // [key][dim/4] int8x4
+    __shared__ __align__(8) uint32_t s_v[128][9];    // [dim][key/2] half2
+    __shared__ __align__(16) float   s_ks[16][4];    // K scales per key, 32-dim group
+
+    float o[16][4] = {};
+    float mx0 = -1e30f, mx1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+
+    // 128 threads load 16 keys x 128 bytes in ONE coalesced uint4 per thread!
+    const int ki = warp * 4 + (lane >> 3); // 0..15
+    const int wg = lane & 7;               // 0..7 (16 bytes each)
+    const int tile_end = last >> 4;
+    int t0 = lo >> 4;
+    t0 += (split - t0 % kDfAttnSplit + kDfAttnSplit) % kDfAttnSplit;
+
+    for (int tile = t0; tile <= tile_end; tile += kDfAttnSplit) {
+        const int p = tile * 16 + ki;
+        uint4 rk = make_uint4(0, 0, 0, 0), rv = make_uint4(0, 0, 0, 0);
+        float ksc = 0.0f, vsc = 0.0f;
+        if (p >= lo && p <= last) {
+            const int slot = p % kDfRing;
+            rk = __ldg(reinterpret_cast<const uint4*>(ring.q(0, slot, kh) + wg * 16));
+            rv = __ldg(reinterpret_cast<const uint4*>(ring.q(1, slot, kh) + wg * 16));
+            ksc = __half2float(__ldg(ring.sc(0, slot, kh) + (wg >> 1)));
+            vsc = __half2float(__ldg(ring.sc(1, slot, kh) + (wg >> 1)));
+        }
+        s_k[ki][wg * 4 + 0] = rk.x; s_k[ki][wg * 4 + 1] = rk.y;
+        s_k[ki][wg * 4 + 2] = rk.z; s_k[ki][wg * 4 + 3] = rk.w;
+        if ((wg & 1) == 0) s_ks[ki][wg >> 1] = ksc;
+
+        // Pack V into s_v[dim][ki/2] half2: lane xor 8 holds the other key of the pair!
+        const uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+        const bool odd = (ki & 1) != 0;
+        const int pair = ki >> 1;
         #pragma unroll
-        for (int r = 0; r < 8; ++r) { sm[warp][r] = mx[r]; sl[warp][r] = ls[r]; }
-    }
-    __syncthreads();
-    for (int r = 0; r < 8; ++r) {
-        sa[warp][lane] = acc[r];
-        __syncthreads();
-        if (warp == 0) {
-            float m = -1e30f, l = 0.0f;
-            float4 a = make_float4(0, 0, 0, 0);
+        for (int wi = 0; wi < 4; ++wi) {
             #pragma unroll
-            for (int w = 0; w < 8; ++w) if (sl[w][r] > 0.0f) m = fmaxf(m, sm[w][r]);
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                if (sl[w][r] > 0.0f) {
-                    const float f = expf(sm[w][r] - m);
-                    const float4 sv = sa[w][lane];
-                    l += f * sl[w][r];
-                    a.x += f * sv.x; a.y += f * sv.y; a.z += f * sv.z; a.w += f * sv.w;
+            for (int bi = 0; bi < 4; ++bi) {
+                const float fv = (float)(int)(int8_t)((rw[wi] >> (bi * 8)) & 255u) * vsc;
+                const float peer = __shfl_xor_sync(0xffffffffu, fv, 8);
+                if (!odd) {
+                    const half2 h = __floats2half2_rn(fv, peer);
+                    s_v[wg * 16 + wi * 4 + bi][pair] = *reinterpret_cast<const uint32_t*>(&h);
                 }
             }
-            const size_t at = ((size_t)(row_off + r) * kDfHeads + h) * kDfAttnSplit + split;
-            reinterpret_cast<float4*>(part_o + at * kDfD)[lane] = a;
-            if (lane == 0) { part_ml[at * 2] = m; part_ml[at * 2 + 1] = l; }
         }
         __syncthreads();
+
+        float s[2][4] = {};
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int k0 = n * 8 + t4 * 2, k1 = k0 + 1;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t bx = s_k[n * 8 + grp][g * 8 + t4];
+                const uint32_t by = s_k[n * 8 + grp][g * 8 + 4 + t4];
+                int d[4] = {};
+                gl_mma_m16n8k32_s8(d, qf[g * 2][0], qf[g * 2][1], qf[g * 2 + 1][0], qf[g * 2 + 1][1], bx, by);
+                const float ks0 = s_ks[k0][g], ks1 = s_ks[k1][g];
+                s[n][0] += (float)d[0] * qs[g][0] * ks0;
+                s[n][1] += (float)d[1] * qs[g][0] * ks1;
+                s[n][2] += (float)d[2] * qs[g][1] * ks0;
+                s[n][3] += (float)d[3] * qs[g][1] * ks1;
+            }
+        }
+        const int p0 = tile * 16;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int pk = p0 + n * 8 + t4 * 2 + i;
+                if (pk < lo || pk > last || (is_causal && pk > qp0) || pk <= qp0 - kDfWindow) s[n][i] = -3e30f;
+                if (pk < lo || pk > last || (is_causal && pk > qp1) || pk <= qp1 - kDfWindow) s[n][i + 2] = -3e30f;
+            }
+        }
+        float m0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
+        float m1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+        #pragma unroll
+        for (int x = 1; x <= 2; x <<= 1) {
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, x));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, x));
+        }
+        if (__any_sync(0xffffffffu, m0 > mx0 || m1 > mx1)) {
+            const float f0 = m0 > mx0 ? expf(mx0 - m0) : 1.0f, f1 = m1 > mx1 ? expf(mx1 - m1) : 1.0f;
+            #pragma unroll
+            for (int n = 0; n < 16; ++n) { o[n][0] *= f0; o[n][1] *= f0; o[n][2] *= f1; o[n][3] *= f1; }
+            l0 *= f0; l1 *= f1;
+            mx0 = fmaxf(mx0, m0); mx1 = fmaxf(mx1, m1);
+        }
+        uint32_t pa[4];
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const float e0 = expf(s[n][0] - mx0 + kLogP), e1 = expf(s[n][1] - mx0 + kLogP);
+            const float e2 = expf(s[n][2] - mx1 + kLogP), e3 = expf(s[n][3] - mx1 + kLogP);
+            l0 += e0 + e1; l1 += e2 + e3;
+            pa[n * 2]     = gl_h2(e0, e1);
+            pa[n * 2 + 1] = gl_h2(e2, e3);
+        }
+        #pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            const int dcol = n * 8 + grp;
+            const uint32_t bx = s_v[dcol][t4];
+            const uint32_t by = s_v[dcol][t4 + 4];
+            gl_mma_m16n8k16_f16(o[n][0], o[n][1], o[n][2], o[n][3], pa[0], pa[1], pa[2], pa[3], bx, by);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int x = 1; x <= 2; x <<= 1) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, x);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, x);
+    }
+    const size_t at0 = ((size_t)r0 * kDfHeads + h0) * kDfAttnSplit + split;
+    const size_t at1 = ((size_t)r1 * kDfHeads + h0) * kDfAttnSplit + split;
+    float2* p0 = reinterpret_cast<float2*>(part_o + at0 * kDfD) + t4;
+    float2* p1 = reinterpret_cast<float2*>(part_o + at1 * kDfD) + t4;
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        p0[n * 4] = make_float2(o[n][0], o[n][1]);
+        p1[n * 4] = make_float2(o[n][2], o[n][3]);
+    }
+    if (t4 == 0) {
+        *reinterpret_cast<float2*>(part_ml + at0 * 2) = make_float2(mx0, l0);
+        *reinterpret_cast<float2*>(part_ml + at1 * 2) = make_float2(mx1, l1);
     }
 }
 
@@ -1146,7 +1248,7 @@ struct GlimmerDFlash2 {
             launch_gl_exl3_batch<B, true>(st, bq);
             gl_df_qkv_prep_kernel<<<dim3(kDfHeads + kDfKv, B), 32, 0, st>>>(
                 part, l.q.svh, l.qn, q, GlDfKv{pk, pv, l.k.svh, l.v.svh, l.kn, {l.kv}}, sq, d_pos);
-            gl_df_attn8_kernel<<<dim3(kDfHeads * kDfAttnSplit, 2), 256, 0, st>>>(q, GlDfRing{l.kv}, po, pml, d_pos, d_min, is_causal);
+            gl_df_attn8_kernel<<<kDfKv * kDfAttnSplit, 128, 0, st>>>(q, GlDfRing{l.kv}, po, pml, d_pos, d_min, is_causal);
             gl_df_attn_merge_rot_kernel<<<dim3(sh, B), 256, 0, st>>>(po, pml, l.o.suh, xq(0), xsc(0), sh);
             sub_mul(st, l.o, kDfQDim, sh);
 
