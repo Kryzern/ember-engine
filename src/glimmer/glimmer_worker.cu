@@ -135,16 +135,16 @@ struct GlimmerRunner {
     int   df_width       = 16;            // nodes to verify, see kVerWidths
     // Selector score -> P(the target picks this child) = softmax(beta * score). Fitted on 14K draft positions of 12 prompts:
     // the predicted number of accepted tokens is within 3% of the real one for every tree size from 4 to 32 nodes.
-    float df_beta        = 3.75f;
+    float df_beta        = 5.0f;
     // Stochastic targets: children are drawn from softmax(df_q_beta * score). Sharp, so that only near ties are really random.
     float df_q_beta      = 9.0f;
 
-    // Every round verifies the whole tree: 16 rows cost 7% more than 8 and accept 14% (prose) to 45% (code) more tokens. Two rows
-    // end the prefill, eight are for experiments (DFSET).
+    // Supported verify widths (set via EMBER_DFLASH2_WIDTH or DFSET)
     static constexpr int kVerWidths[]  = {2, 8, 16};
     static constexpr int kNumVer       = 3;
     static constexpr int kCtxWidths[]  = {4, 8, 16};
     static constexpr int kNumCtx       = 3;
+    bool    fast_attn     = false;        // EMBER_ATTN_FAST=1: 1-part INT8/FP16 TC decode attention (2 CTAs/SM!)
     bool    round_queued = false;         // the round for (queued_tok, queued_pos) is already on the stream
     int32_t queued_tok   = 0;
     int     queued_pos   = 0;
@@ -349,6 +349,7 @@ struct GlimmerRunner {
         if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) df_width = std::atoi(fw) > 0 ? std::atoi(fw) : kMaxVer;
         if (const char* be = std::getenv("EMBER_DFLASH2_BETA")) df_beta = (float)std::atof(be);
         if (const char* qb = std::getenv("EMBER_DFLASH2_QBETA")) df_q_beta = std::max(0.01f, (float)std::atof(qb));
+        if (const char* fa = std::getenv("EMBER_ATTN_FAST")) fast_attn = (fa[0] != '0');
 
         std::string df_path;
         const char* df_env = std::getenv("EMBER_DFLASH2");
@@ -501,12 +502,14 @@ struct GlimmerRunner {
         if (!ly.is_full) {
             const size_t off = (size_t)ly.swa_i * kSwaRing * kKvHeads * kHeadDim;
             a.swa_k = kv.d_swa_k + off; a.swa_v = kv.d_swa_v + off;
-            if (valid) gl_attn_tc_kernel<false><<<grid, 256, 0, stream>>>(a);       // wide prefill
-            else       gl_attn_tc_kernel<false, true><<<grid, 256, 0, stream>>>(a); // decode
+            if (valid)          gl_attn_tc_kernel<false, false, false><<<grid, 256, 0, stream>>>(a); // wide prefill
+            else if (fast_attn) gl_attn_tc_kernel<false, false, true ><<<grid, 256, 0, stream>>>(a); // fast 1-part TC decode
+            else                gl_attn_tc_kernel<false, true,  true ><<<grid, 256, 0, stream>>>(a); // precise decode
         } else {
             a.full = kv.full(ly.full_i);
-            if (valid) gl_attn_tc_kernel<true><<<grid, 256, 0, stream>>>(a);       // wide prefill
-            else       gl_attn_tc_kernel<true, true><<<grid, 256, 0, stream>>>(a); // decode
+            if (valid)          gl_attn_tc_kernel<true,  false, false><<<grid, 256, 0, stream>>>(a); // wide prefill
+            else if (fast_attn) gl_attn_tc_kernel<true,  false, true ><<<grid, 256, 0, stream>>>(a); // fast INT8-QK 1-part TC decode
+            else                gl_attn_tc_kernel<true,  true,  true ><<<grid, 256, 0, stream>>>(a); // precise decode
         }
     }
 

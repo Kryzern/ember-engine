@@ -367,7 +367,7 @@ __device__ __forceinline__ float gl_softcap(float x) {
     return kSoftcap * tanhf(x * kMultOverCap);
 }
 template <int K_BITS, bool HALF, int M_ROWS, bool Q8, bool CAP>
-__global__ __launch_bounds__(256, kMmaOcc)
+__global__ __launch_bounds__(256, (M_ROWS > 16 ? 2 : kMmaOcc))
 void gl_exl3_mma_kernel(
     const void* __restrict__     x_rot,
     const float* __restrict__    xs,       // Q8: [M_ROWS] row scales
@@ -376,7 +376,7 @@ void gl_exl3_mma_kernel(
     float* __restrict__          y_out,
     int                          K_dim,
     int                          N_dim) {
-    constexpr int PASSES = (M_ROWS > 8) ? 2 : 1, C = kMmaCols;
+    constexpr int PASSES = (M_ROWS + 7) / 8, C = kMmaCols;
     __shared__ __align__(8) uint32_t smem[kMmaSmemWords];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tid4 = lane & 3;
     const int tn = (blockIdx.x * 8 + warp) * C;
@@ -445,9 +445,9 @@ struct GlExl3Batch {
 __host__ __device__ __forceinline__ int gl_q8_chunks_per_split(int chunks, int split) { return (chunks + split - 1) / split; }
 
 template <int M_ROWS, int NJ, bool Q8>
-__global__ __launch_bounds__(256, kMmaOcc)
+__global__ __launch_bounds__(256, (M_ROWS > 16 ? 2 : kMmaOcc))
 void gl_exl3_batch_kernel(GlExl3Batch<NJ> b) {
-    constexpr int PASSES = (M_ROWS > 8) ? 2 : 1, C = kMmaCols;
+    constexpr int PASSES = (M_ROWS + 7) / 8, C = kMmaCols;
     __shared__ __align__(8) uint32_t smem[kMmaSmemWords];
     // {job, split, first column tile} of this warp. The volatile read of ctaid keeps the compiler from carrying the
     // output pointers through the tile loop: they are looked up again afterwards.

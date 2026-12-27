@@ -346,7 +346,7 @@ __device__ __forceinline__ uint32_t gl_h2_rest(float a, float b, uint32_t hi) {
     return gl_h2(a - h.x, b - h.y);
 }
 
-template <bool FULL, bool PRECISE = false>
+template <bool FULL, bool PRECISE = false, bool TREE = PRECISE>
 __global__ __launch_bounds__(256, PRECISE ? 1 : 2)
 void gl_attn_tc_kernel(GlAttnTc a) {
     constexpr bool Q8 = FULL && !PRECISE;                   // INT8 scores: Q4 keys are integers already
@@ -363,7 +363,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     int qp, last;
     uint32_t leads = 0u; // rows of the group whose version is needed
     int my_lead = -1;
-    if constexpr (PRECISE) {
+    if constexpr (TREE) {
         const GlTree& t = *a.tree;
         qp = row < rows ? base + t.depth[row] : -1;
         last = -1;
@@ -384,7 +384,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     }
     if (last < a.min_pos) return;
     const bool active = row < rows && qp >= a.min_pos;
-    const int  first  = FULL ? 0 : max(0, base + (PRECISE ? 0 : row0) - (kWindow - 1));
+    const int  first  = FULL ? 0 : max(0, base + (TREE ? 0 : row0) - (kWindow - 1));
     constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128)
     constexpr float kLogP  = 6.931471805599453f;   // probabilities are scaled by 1024 to stay clear of FP16 subnormals
 
@@ -443,7 +443,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
         Raw r;
         uint4 &rk = r.k, &rv = r.v;
         int p = tile * 16 + ki;
-        if constexpr (PRECISE) {
+        if constexpr (TREE) {
             if (lead >= 0 && p >= base) p = base + (p - base <= a.tree->depth[lead] ? a.tree->anc[lead][p - base] : 0); // else masked
         }
         if constexpr (FULL) {
@@ -515,11 +515,11 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     struct Item { int tile, lead; };
     const int tile_end = last >> 4;
     auto from_tile = [&](int t) -> Item {
-        if constexpr (PRECISE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(leads) - 1}; }
+        if constexpr (TREE) { if (t <= tile_end && t * 16 + 15 >= base) return {t, row0 + __ffs(leads) - 1}; }
         return {t, -1};
     };
     auto after = [&](const Item& i) -> Item {
-        if constexpr (PRECISE) {
+        if constexpr (TREE) {
             if (i.lead >= 0) {
                 const uint32_t rest = leads & (0xfffffffeu << (i.lead - row0));
                 if (rest) return {i.tile, row0 + __ffs(rest) - 1};
