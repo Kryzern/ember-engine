@@ -1,7 +1,7 @@
 """Ember Muse-Glimmer-1.5-30B EXL3 OpenAI-Compatible Server (zero external pip dependencies).
 
 Serves /health, /v1/models, and /v1/chat/completions (streaming SSE + non-streaming) on port 19125,
-backed by native CUDA glimmer_worker.exe with:
+backed by the native CUDA worker (glimmer_worker.exe on Windows, glimmer_worker on Linux) with:
   - Exact pure-stdlib o200k_base / Muse-Glimmer byte-level BPE tokenizer
   - Exact official chat_template.jinja formatting (reasoning_effort: low/medium/high/xhigh -> 8/32/256/512)
   - Multi-channel recipient parser (to=self -> reasoning_content, to=user/commentary -> content,
@@ -11,6 +11,7 @@ backed by native CUDA glimmer_worker.exe with:
 
 import argparse
 import base64
+import collections
 import datetime
 import hashlib
 import html
@@ -22,6 +23,7 @@ import math
 import os
 import re
 import select
+import signal
 import socket
 import socketserver
 import subprocess
@@ -648,7 +650,7 @@ def parse_atem_tool_calls(body: str, tools: list | None = None) -> list[dict]:
 
 
 # -----------------------------------------------------------------------------
-# Native CUDA glimmer_worker.exe Process Bridge
+# Native CUDA glimmer_worker Process Bridge
 # -----------------------------------------------------------------------------
 def _muse_smart_resize(width: int, height: int, patch_size: int = 28, max_tokens: int = 1024) -> tuple[int, int]:
     """Exact match to MuseGlimmerImageProcessor.smart_resize (returns (new_width, new_height))."""
@@ -673,12 +675,32 @@ class ImageError(Exception):
     """An image in the request cannot be used. Sent to the client as HTTP 400."""
 
 
+class WorkerError(RuntimeError):
+    """The worker could not start, exited, or failed a request. Carries its exit code and the end of its stderr."""
+
+    def __init__(self, message: str, returncode: int | None = None, stderr_tail: list[str] | None = None):
+        self.returncode = returncode
+        self.stderr_tail = list(stderr_tail or [])
+        detail = f" (rc={returncode})" if returncode is not None else ""
+        if self.stderr_tail:
+            detail += "\n  worker stderr:\n    " + "\n    ".join(self.stderr_tail[-12:])
+        super().__init__(message + detail)
+
+
+_DONE_STOP_RE = re.compile(r"\bstop=(\w+)")
+
+
 class GlimmerWorkerBridge:
     def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
         self.lock = threading.Lock()
         self.req_lock = threading.Lock()
         self.args = (worker_exe, model_dir, max_ctx)
         self.max_ctx = max_ctx
+        self.stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
+        self.last_stop: str | None = None  # stop= of the last DONE (eos, length, ctx, loop, cancel); None if not reported
+        self.exit_method: str | None = None
+        self.proc = None
+        self._stderr_thread = None
         self._launch()
 
     def clear_images(self):
@@ -747,20 +769,39 @@ class GlimmerWorkerBridge:
         rc = self.proc.poll()
         if rc is not None:
             print(f"[GLIMMER-SERVE] worker died (rc={rc}); respawning", flush=True)
+            self._release_pipes()
             self._launch()
+
+    def _pump_stderr(self, pipe):
+        """Mirrors the worker's stderr and keeps its last lines for WorkerError messages."""
+        try:
+            for line in pipe:
+                self.stderr_tail.append(line.rstrip("\n"))
+                sys.stderr.write(line)
+                sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
     def _launch(self):
         worker_exe, model_dir, max_ctx = self.args
         self.ready = False
+        self.stderr_tail.clear()
         print(f"[GLIMMER-SERVE] Launching {worker_exe} ({model_dir}, ctx={max_ctx}) ...", flush=True)
-        self.proc = subprocess.Popen(
-            [worker_exe, model_dir, str(max_ctx)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            text=True,
-            bufsize=1,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                [worker_exe, model_dir, str(max_ctx)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as e:
+            raise WorkerError(f"cannot start worker {worker_exe}: {e}") from e
+        self._stderr_thread = threading.Thread(target=self._pump_stderr, args=(self.proc.stderr,), daemon=True)
+        self._stderr_thread.start()
         for line in self.proc.stdout:
             line = line.strip()
             if line == "READY":
@@ -770,7 +811,31 @@ class GlimmerWorkerBridge:
             elif line:
                 print(line, flush=True)
         if not self.ready:
-            raise RuntimeError("glimmer_worker.exe exited before READY")
+            rc = self._reap()
+            raise WorkerError(f"{os.path.basename(worker_exe)} exited before READY", rc, list(self.stderr_tail))
+
+    def _reap(self, timeout: float = 5.0) -> int | None:
+        """Waits for an exiting worker (kills it after `timeout`), then releases its pipes."""
+        try:
+            rc = self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            rc = self.proc.wait()
+        self._release_pipes()
+        return rc
+
+    def _release_pipes(self):
+        p = self.proc
+        for pipe in (p.stdin, p.stdout):
+            try:
+                if pipe:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        if self._stderr_thread:
+            self._stderr_thread.join(5.0)  # ends at EOF, so the tail is complete
+        if p.stderr:
+            p.stderr.close()
 
     def generate_stream(
         self,
@@ -783,17 +848,23 @@ class GlimmerWorkerBridge:
         presence_penalty: float = 0.0,
         client_gone=None,
     ):
+        """Yields generated token ids. Raises WorkerError if the worker dies, rejects the request or reports a
+        CUDA error; afterwards `self.last_stop` holds the stop reason of the DONE line."""
         n_prompt = len(prompt_ids)
         with self.lock:
             self.ensure_alive()
+            self.last_stop = None
             cmd = (
                 f"GENX {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} "
                 f"{repetition_penalty:.4f} {presence_penalty:.4f} "
                 + " ".join(str(i) for i in prompt_ids)
                 + "\n"
             )
-            self.proc.stdin.write(cmd)
-            self.proc.stdin.flush()
+            try:
+                self.proc.stdin.write(cmd)
+                self.proc.stdin.flush()
+            except OSError as e:
+                raise WorkerError("worker stdin closed", self._reap(), list(self.stderr_tail)) from e
             done_seen = False
             t_start = t_last = time.time()
             n_tok = n_last = 0
@@ -815,9 +886,11 @@ class GlimmerWorkerBridge:
                         yield int(line[2:])
                     elif line.startswith("DONE"):
                         done_seen = True
+                        m = _DONE_STOP_RE.search(line)
+                        self.last_stop = m[1] if m else None
                         parts = line.split()
                         tps = float(parts[2]) if len(parts) >= 3 else 0.0
-                        extra = " ".join(parts[3:]).strip("()")
+                        extra = " ".join(parts[3:]).replace("(", "").replace(")", "")
                         print(f"[GEN] {parts[1]} tokens @ {tps:.1f} tok/s (prompt={n_prompt}) {extra}", flush=True)
                         break
             finally:
@@ -830,6 +903,48 @@ class GlimmerWorkerBridge:
                     for line in self.proc.stdout:
                         if line.strip().startswith("DONE"):
                             break
+            # Only reached when the loop ended by itself: no DONE means the worker's stdout closed
+            if not done_seen:
+                raise WorkerError(f"worker exited during generation after {n_tok} tokens",
+                                  self._reap(), list(self.stderr_tail))
+            if self.last_stop == "invalid":
+                raise WorkerError(f"worker rejected the request (prompt={n_prompt} tokens, max_tokens={max_tokens}, "
+                                  f"max_ctx={self.max_ctx})")
+            if self.last_stop == "error":
+                # the CUDA context is unusable after a device fault: restart the worker on the next request
+                self.proc.kill()
+                raise WorkerError("CUDA error during generation; worker restarted on the next request",
+                                  self._reap(), list(self.stderr_tail))
+
+    def close(self, timeout: float = 30.0) -> int | None:
+        """CANCEL + QUIT, then terminate, then kill, each followed by wait(): leaves no orphan or zombie.
+        Records the step that worked in `self.exit_method` and returns the exit code."""
+        p = self.proc
+        if p is None:
+            return None
+        if p.poll() is not None:
+            self.exit_method = self.exit_method or "already_exited"
+        else:
+            self.exit_method = "quit"
+            try:
+                p.stdin.write("CANCEL\nQUIT\n")  # CANCEL ends a running generation; it does nothing otherwise
+                p.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            try:
+                p.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self.exit_method = "terminate"
+                p.terminate()
+                try:
+                    p.wait(min(timeout, 10.0))
+                except subprocess.TimeoutExpired:
+                    self.exit_method = "kill"
+                    p.kill()
+                    p.wait()
+        self._release_pipes()
+        self.ready = False
+        return p.returncode
 
 
 # -----------------------------------------------------------------------------
@@ -1020,6 +1135,13 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
             if self.path not in ("/v1/chat/completions", "/chat/completions"):
                 self._send_json(404, {"error": "not found"})
                 return
+            try:
+                self._chat()
+            except WorkerError as e:  # streams report it in-band; anything else fails before the headers
+                print(f"[GLIMMER-SERVE] worker error: {e}", flush=True)
+                self._send_json(500, {"error": {"message": str(e), "type": "worker_error"}})
+
+        def _chat(self):
             clen = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(clen).decode("utf-8"))
 
@@ -1137,6 +1259,16 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         self.wfile.flush()
                     except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
                         pass
+                    except WorkerError as e:
+                        print(f"[GLIMMER-SERVE] worker error during stream: {e}", flush=True)
+                        try:
+                            err = {"error": {"message": str(e), "type": "worker_error"}}
+                            self._write_sse_chunk(f"data: {json.dumps(err)}\n\n")
+                            self._write_sse_chunk("data: [DONE]\n\n")
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                            pass
                 else:
                     content_parts, think_parts, tool_calls = [], [], []
                     n_comp = 0
@@ -1182,15 +1314,35 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         super().handle_error(request, client_address)
 
 
-def _default_worker() -> str:
-    here = os.path.dirname(os.path.abspath(__file__))
-    for cand in (
-        os.path.join(here, "glimmer_worker.exe"),
-        os.path.join(here, "build", "glimmer_worker.exe"),
-    ):
-        if os.path.exists(cand):
+def worker_binary_name(platform: str | None = None) -> str:
+    """glimmer_worker.exe on Windows, glimmer_worker elsewhere (Linux build of build_glimmer.sh)."""
+    return "glimmer_worker" + (".exe" if (platform or sys.platform).startswith("win") else "")
+
+
+def _default_worker(here: str | None = None, platform: str | None = None) -> str:
+    """First existing worker: next to this script, in build/, or in src/glimmer/build/ from the repository root.
+    Otherwise the build output the user is told to create."""
+    here = here or os.path.dirname(os.path.abspath(__file__))
+    name = worker_binary_name(platform)
+    cands = (
+        os.path.join(here, name),
+        os.path.join(here, "build", name),
+        os.path.join(here, "src", "glimmer", "build", name),
+    )
+    for cand in cands:
+        if os.path.isfile(cand):
             return cand
-    return os.path.join(here, "build", "glimmer_worker.exe")
+    return cands[2] if os.path.isdir(os.path.join(here, "src", "glimmer")) else cands[1]
+
+
+def check_worker_path(path: str) -> str | None:
+    """None if `path` can be launched, else an actionable error message."""
+    if not os.path.isfile(path):
+        hint = "src\\glimmer\\build_glimmer.cmd" if sys.platform.startswith("win") else "src/glimmer/build_glimmer.sh"
+        return f"worker not found: {path}. Build it with {hint} or pass --worker."
+    if not sys.platform.startswith("win") and not os.access(path, os.X_OK):
+        return f"worker is not executable: {path} (chmod +x)"
+    return None
 
 
 def main():
@@ -1203,19 +1355,35 @@ def main():
     ap.add_argument("--model-id", default="ember-glimmer-1.5-30b")
     args = ap.parse_args()
 
+    err = check_worker_path(args.worker)
+    if err:
+        print(f"[GLIMMER-SERVE] {err}", file=sys.stderr, flush=True)
+        sys.exit(2)
     if _PILImage is None or _np is None:
         print("[GLIMMER-SERVE] Image input is off: pip install pillow numpy", flush=True)
     tok = GlimmerBpeTokenizer(os.path.join(args.model, "tokenizer.json"))
-    worker = GlimmerWorkerBridge(args.worker, args.model, args.max_context)
-    srv = ThreadedHTTPServer((args.bind, args.port), make_handler(tok, worker, args.model_id))
-    print(f"[GLIMMER-SERVE] Ember Muse-Glimmer-1.5-30B OpenAI server listening on http://{args.bind}:{args.port}/v1", flush=True)
     try:
+        worker = GlimmerWorkerBridge(args.worker, args.model, args.max_context)
+    except WorkerError as e:
+        print(f"[GLIMMER-SERVE] {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
+
+    def _on_sigterm(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _on_sigterm)  # systemd / docker stop: same clean shutdown as Ctrl+C
+    srv = None
+    try:
+        srv = ThreadedHTTPServer((args.bind, args.port), make_handler(tok, worker, args.model_id))
+        print(f"[GLIMMER-SERVE] Ember Muse-Glimmer-1.5-30B OpenAI server listening on http://{args.bind}:{args.port}/v1", flush=True)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        if worker.proc.poll() is None:
-            worker.proc.terminate()
+        if srv is not None:
+            srv.server_close()
+        rc = worker.close()
+        print(f"[GLIMMER-SERVE] worker stopped ({worker.exit_method}, rc={rc})", flush=True)
 
 
 if __name__ == "__main__":

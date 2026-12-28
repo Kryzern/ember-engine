@@ -390,6 +390,39 @@ struct GlimmerRunner {
         return true;
     }
 
+    // Fails before the multi-GiB load when the GPU is missing, too old (the kernels need mma.sync / cp.async, sm_80+),
+    // or when the binary carries no cubin/PTX for it (e.g. built for sm_120a only and run on an L4 = sm_89).
+    static bool check_device() {
+        int n_dev = 0, dev = 0, rt = 0, drv = 0;
+        cudaError_t err = cudaGetDeviceCount(&n_dev);
+        if (err != cudaSuccess || n_dev == 0) {
+            std::fprintf(stderr, "[GLIMMER] No CUDA device: %s\n", err != cudaSuccess ? cudaGetErrorString(err) : "0 devices");
+            return false;
+        }
+        cudaGetDevice(&dev);
+        cudaDeviceProp prop{};
+        cudaGetDeviceProperties(&prop, dev);
+        cudaRuntimeGetVersion(&rt);
+        cudaDriverGetVersion(&drv);
+        std::fprintf(stderr, "[GLIMMER] Device %d: %s sm_%d%d, %.2f GiB, %d SMs | CUDA runtime %d.%d, driver %d.%d\n",
+                     dev, prop.name, prop.major, prop.minor, prop.totalGlobalMem / (double)(1ULL << 30),
+                     prop.multiProcessorCount, rt / 1000, (rt % 1000) / 10, drv / 1000, (drv % 1000) / 10);
+        if (prop.major < 8) {
+            std::fprintf(stderr, "[GLIMMER] sm_%d%d is not supported: Ampere (sm_80) or newer is required\n", prop.major, prop.minor);
+            return false;
+        }
+        cudaFuncAttributes fa{};
+        err = cudaFuncGetAttributes(&fa, gl_add_pos_const_kernel);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[GLIMMER] This build has no kernel image for sm_%d%d (%s). Rebuild with "
+                         "-gencode arch=compute_%d%d,code=sm_%d%d (Linux: EMBER_CUDA_ARCH=%d%d build_glimmer.sh)\n",
+                         prop.major, prop.minor, cudaGetErrorString(err),
+                         prop.major, prop.minor, prop.major, prop.minor, prop.major, prop.minor);
+            return false;
+        }
+        return true;
+    }
+
     bool init(const std::string& model_dir, int max_ctx) {
         if (const char* sd = std::getenv("EMBER_SEED")) {
             rng.seed((uint32_t)std::strtoul(sd, nullptr, 10));
@@ -403,6 +436,7 @@ struct GlimmerRunner {
         }
         model_dir_path = model_dir;
         max_seq = (max_ctx + 15) & ~15; // attention reads whole 16-key tiles
+        if (!check_device()) return false;
         if (!load_glimmer_exl3_model(model_dir, model)) return false;
         cudaStreamCreate(&stream);
         int dev = 0;
@@ -532,6 +566,11 @@ struct GlimmerRunner {
         }
 
         capture_graphs();
+        if (graph_failed) return false;
+        if (cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            std::fprintf(stderr, "[GLIMMER] CUDA error during init: %s\n", cudaGetErrorString(err));
+            return false;
+        }
 
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
@@ -876,15 +915,26 @@ struct GlimmerRunner {
         cudaGraphLaunch(graph(p, r), stream);
     }
 
+    // A failed capture used to leave a null graph that later launches silently skip (garbage tokens, no error).
+    bool graph_failed = false;
+
     template <typename Fn>
     cudaGraphExec_t capture(Fn&& fn) {
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ex = nullptr;
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-        fn();
-        cudaStreamEndCapture(stream, &g);
-        cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
-        cudaGraphDestroy(g);
+        cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        if (err == cudaSuccess) {
+            fn();
+            err = cudaStreamEndCapture(stream, &g);
+        }
+        if (err == cudaSuccess) err = cudaGraphInstantiate(&ex, g, 0ull); // CUDA 12+ signature (C++20 needs nvcc 12)
+        if (g) cudaGraphDestroy(g);
+        if (err != cudaSuccess || !ex) {
+            if (!graph_failed)
+                std::fprintf(stderr, "[GLIMMER] CUDA graph capture failed: %s\n", cudaGetErrorString(err));
+            graph_failed = true;
+            cudaGetLastError(); // clear the sticky launch error so the message above stays the first one
+        }
         return ex;
     }
 
@@ -1614,11 +1664,20 @@ struct GlimmerRunner {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: glimmer_worker.exe <model_dir> [max_ctx=131072]\n");
+        std::fprintf(stderr, "Usage: glimmer_worker <model_dir> [max_ctx=131072]\n");
         return 1;
     }
     const std::string model_dir = argv[1];
-    const int max_ctx = (argc >= 3) ? std::atoi(argv[2]) : 131072;
+    int max_ctx = 131072;
+    if (argc >= 3) {
+        char* end = nullptr;
+        const long v = std::strtol(argv[2], &end, 10);
+        if (end == argv[2] || *end != '\0' || v < 64 || v > (1L << 30)) {
+            std::fprintf(stderr, "[GLIMMER] Invalid max_ctx '%s' (expected an integer >= 64)\n", argv[2]);
+            return 1;
+        }
+        max_ctx = (int)v;
+    }
 
     ember::glimmer::GlimmerRunner runner;
     if (!runner.init(model_dir, max_ctx)) {
@@ -1797,7 +1856,9 @@ int main(int argc, char** argv) {
             int32_t id;
             while (iss >> id) prompt.push_back(id);
             if (prompt.empty() || (int)prompt.size() >= runner.max_seq - 2 || max_new <= 0) {
-                std::printf("DONE 0 0.0\n");
+                std::fprintf(stderr, "[GLIMMER] Rejected %s: prompt=%zu tokens, max_new=%d, max_ctx=%d\n",
+                             cmd.c_str(), prompt.size(), max_new, runner.max_seq);
+                std::printf("DONE 0 0.0 stop=invalid\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -1838,10 +1899,14 @@ int main(int argc, char** argv) {
 
             auto g0 = std::chrono::steady_clock::now();
             int n_gen = 0, n_rounds = 0, sum_acc = 0;
+            // Why generation ended, last field of DONE: eos | length (max_new) | ctx (max_ctx reached) | loop (guard)
+            // | cancel (CANCEL from the server) | error (CUDA fault, set below)
+            const char* stop_reason = "length";
 
             if (runner.use_df) {
                 while (n_gen < max_new) {
-                    if (runner.is_stop(next_tok) || commands.cancelled()) break;
+                    if (runner.is_stop(next_tok)) { stop_reason = "eos"; break; }
+                    if (commands.cancelled()) { stop_reason = "cancel"; break; }
                     if (n_gen == 0) {
                         std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
@@ -1849,6 +1914,7 @@ int main(int argc, char** argv) {
                     if (n_gen + 1 >= max_new || !runner.round_fits()) {
                         if (n_gen != 0) { std::printf("T %d\n", next_tok); std::fflush(stdout); }
                         ++n_gen;
+                        stop_reason = n_gen >= max_new ? "length" : "ctx";
                         break;
                     }
                     int32_t acc[ember::glimmer::kMaxVer];
@@ -1861,7 +1927,7 @@ int main(int argc, char** argv) {
                     bool hit_eos = false;
                     for (int k = 0; k < n_acc && n_gen < max_new; ++k) {
                         const int32_t t = acc[k];
-                        if (runner.is_stop(t)) { hit_eos = true; break; }
+                        if (runner.is_stop(t)) { hit_eos = true; stop_reason = "eos"; break; }
                         if (n_gen != 0) std::printf("T %d\n", t);
                         gen_toks.push_back(t);
                         ++n_gen;
@@ -1870,18 +1936,21 @@ int main(int argc, char** argv) {
                     if (hit_eos) break;
                     if ((n_rounds & 3) == 0 && has_deathloop() > 0) {
                         std::fprintf(stderr, "[LOOP-GUARD] broke repetition cycle at n_gen=%d\n", n_gen);
+                        stop_reason = "loop";
                         break;
                     }
                     next_tok = bonus_tok;
                 }
             } else {
                 for (int step = 0; step < max_new; ++step) {
-                    if (runner.is_stop(next_tok) || commands.cancelled()) break;
+                    if (runner.is_stop(next_tok)) { stop_reason = "eos"; break; }
+                    if (commands.cancelled()) { stop_reason = "cancel"; break; }
                     std::printf("T %d\n", next_tok);
                     std::fflush(stdout);
                     gen_toks.push_back(next_tok);
                     ++n_gen;
-                    if (n_gen >= max_new || runner.pos >= runner.max_seq - 1) break;
+                    if (n_gen >= max_new) { stop_reason = "length"; break; }
+                    if (runner.pos >= runner.max_seq - 1) { stop_reason = "ctx"; break; }
                     executed.push_back(next_tok);
                     const int32_t prev = next_tok;
                     next_tok = runner.step_token(prev);
@@ -1894,17 +1963,23 @@ int main(int argc, char** argv) {
                     if (g.penalties() || g.stochastic()) next_tok = runner.choose_next(g);
                     if ((n_gen & 31) == 0 && has_deathloop() > 0) {
                         std::fprintf(stderr, "[LOOP-GUARD] broke repetition cycle at n_gen=%d\n", n_gen);
+                        stop_reason = "loop";
                         break;
                     }
                 }
+            }
+            // Asynchronous faults of this generation's kernels (illegal address, launch failure); not earlier handled errors
+            if (cudaError_t err = cudaStreamSynchronize(runner.stream); err != cudaSuccess) {
+                std::fprintf(stderr, "[GLIMMER] CUDA error during generation: %s\n", cudaGetErrorString(err));
+                stop_reason = "error";
             }
 
             auto g1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(g1 - g0).count();
             if (executed.size() >= 64) runner.save_snapshot(runner.snap_postgen, executed);
-            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f)\n",
+            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f) stop=%s\n",
                         n_gen, n_gen / (sec + 1e-9), n_rounds,
-                        n_rounds ? (double)sum_acc / n_rounds : 1.0);
+                        n_rounds ? (double)sum_acc / n_rounds : 1.0, stop_reason);
             std::fflush(stdout);
         }
     }
