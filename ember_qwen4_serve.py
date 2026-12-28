@@ -362,6 +362,7 @@ class Qwen4WorkerBridge:
     def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
         self.lock = threading.Lock()
         self.args = (worker_exe, model_dir, max_ctx)
+        self.max_ctx = max_ctx
         self._launch()
 
     def ensure_alive(self):
@@ -393,6 +394,16 @@ class Qwen4WorkerBridge:
                 print(line, flush=True)
         if not self.ready:
             raise RuntimeError("qwen4_worker.exe exited before READY")
+
+    def clear_images(self):
+        """Drop images the worker already holds for a request that will not be sent."""
+        with self.lock:
+            self.ensure_alive()
+            self.proc.stdin.write("IMG_CLEAR\n")
+            self.proc.stdin.flush()
+            for line in self.proc.stdout:
+                if line.startswith("IMG_OK"):
+                    break
 
     def encode_image_url(self, url: str) -> int:
         if Image is None or not url:
@@ -619,6 +630,17 @@ def _parse_tool_call_body(body: str, tools: list | None = None) -> dict | None:
     return None
 
 
+# Context kept free: the worker stops when a full 8-token round no longer fits.
+CTX_RESERVE = 16
+
+
+def _finish_reason(n_comp: int, max_tokens: int, has_tool_calls: bool) -> str:
+    """Hitting the limit wins over tool calls: a call that was cut off may have incomplete arguments."""
+    if n_comp >= max_tokens:
+        return "length"
+    return "tool_calls" if has_tool_calls else "stop"
+
+
 # -----------------------------------------------------------------------------
 # OpenAI-Compatible HTTP Server (/health, /v1/models, /v1/chat/completions)
 # -----------------------------------------------------------------------------
@@ -707,6 +729,18 @@ def make_handler(tok: Qwen4BpeTokenizer, worker: Qwen4WorkerBridge, model_id: st
             )
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
+
+            room = worker.max_ctx - len(prompt_ids) - CTX_RESERVE
+            if room < 1:
+                if tok.specials.get("<|image_pad|>", 248056) in prompt_ids:
+                    worker.clear_images()
+                self._send_json(400, {"error": {
+                    "message": f"The prompt has {len(prompt_ids)} tokens and does not fit in the {worker.max_ctx} token context.",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }})
+                return
+            max_tokens = min(max_tokens, room)  # so running out of context also counts as "length"
 
             if stream:
                 self.send_response(200)
@@ -809,7 +843,7 @@ def make_handler(tok: Qwen4BpeTokenizer, worker: Qwen4WorkerBridge, model_id: st
 
                     done_chunk = {
                         "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tc_count > 0 else "stop"}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": _finish_reason(n_comp, max_tokens, tc_count > 0)}],
                     }
                     self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
                     if include_usage:
@@ -869,7 +903,7 @@ def make_handler(tok: Qwen4BpeTokenizer, worker: Qwen4WorkerBridge, model_id: st
                     msg["tool_calls"] = tool_calls
                 self._send_json(200, {
                     "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                    "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                    "choices": [{"index": 0, "message": msg, "finish_reason": _finish_reason(n_comp, max_tokens, bool(tool_calls))}],
                     "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
                 })
 
