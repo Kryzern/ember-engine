@@ -16,6 +16,7 @@
 #include "qwen4_dflash2.cuh"
 #include "qwen4_vision.cuh"
 #include "qwen4_expert_stats.cuh"
+#include "../worker/command_reader.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -2942,9 +2943,9 @@ int main(int argc, char** argv) {
     std::printf("READY\n");
     std::fflush(stdout);
 
+    ember::worker::CommandReader commands;
     std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
+    while (commands.next(line)) {
         std::istringstream iss(line);
         std::string cmd;
         iss >> cmd;
@@ -3434,7 +3435,7 @@ int main(int argc, char** argv) {
                 const int width = runner.use_df ? runner.V_MAX : runner.M_VER;
                 // SINGLE-SYNC SPECULATIVE DECODING (ex_round3: draft2 + GPU PLE + verify3 in 1 sync!)
                 while (n_gen < max_new) {
-                    if (next_tok == 248044 || next_tok == 248046) break;
+                    if (next_tok == 248044 || next_tok == 248046 || commands.cancelled()) break;
                     // The first target token is already known. Don't hold it
                     // behind two MTP calls and a 40-layer verification pass.
                     if (n_gen == 0) {
@@ -3479,7 +3480,7 @@ int main(int argc, char** argv) {
             } else if (runner.has_mtp && !stochastic && !penalties) {
                 // MTP SPECULATIVE DECODING (K=2 drafts, M=3 verify — optimal for 97.5% step-1 MTP, 100% BIT-EXACT!)
                 while (n_gen < max_new) {
-                    if (next_tok == 248044 || next_tok == 248046) break;
+                    if (next_tok == 248044 || next_tok == 248046 || commands.cancelled()) break;
                     std::printf("T %d\n", next_tok);
                     ++n_gen;
                     if (n_gen >= max_new || runner.base.pos >= runner.base.max_seq - runner.M_VER - 1) {
@@ -3513,7 +3514,7 @@ int main(int argc, char** argv) {
                 }
             } else {
                 for (int step = 0; step < max_new; ++step) {
-                    if (next_tok == 248044 || next_tok == 248046) break;
+                    if (next_tok == 248044 || next_tok == 248046 || commands.cancelled()) break;
                     std::printf("T %d\n", next_tok);
                     std::fflush(stdout);
                     ++n_gen;

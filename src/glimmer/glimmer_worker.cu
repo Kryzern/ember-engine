@@ -17,6 +17,7 @@
 #include "glimmer_dflash2.cuh"
 #include "glimmer_lmq.cuh"
 #include "glimmer_vision.cuh"
+#include "../worker/command_reader.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1627,9 +1628,9 @@ int main(int argc, char** argv) {
     std::printf("READY\n");
     std::fflush(stdout);
 
+    ember::worker::CommandReader commands;
     std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
+    while (commands.next(line)) {
         std::istringstream iss(line);
         std::string cmd;
         iss >> cmd;
@@ -1840,7 +1841,7 @@ int main(int argc, char** argv) {
 
             if (runner.use_df) {
                 while (n_gen < max_new) {
-                    if (runner.is_stop(next_tok)) break;
+                    if (runner.is_stop(next_tok) || commands.cancelled()) break;
                     if (n_gen == 0) {
                         std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
@@ -1875,7 +1876,7 @@ int main(int argc, char** argv) {
                 }
             } else {
                 for (int step = 0; step < max_new; ++step) {
-                    if (runner.is_stop(next_tok)) break;
+                    if (runner.is_stop(next_tok) || commands.cancelled()) break;
                     std::printf("T %d\n", next_tok);
                     std::fflush(stdout);
                     gen_toks.push_back(next_tok);

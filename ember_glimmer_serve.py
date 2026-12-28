@@ -21,6 +21,8 @@ import json
 import math
 import os
 import re
+import select
+import socket
 import socketserver
 import subprocess
 import sys
@@ -772,6 +774,7 @@ class GlimmerWorkerBridge:
         top_k: int = 64,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
+        client_gone=None,
     ):
         n_prompt = len(prompt_ids)
         with self.lock:
@@ -791,6 +794,8 @@ class GlimmerWorkerBridge:
                 for line in self.proc.stdout:
                     line = line.strip()
                     if line.startswith("T "):
+                        if client_gone is not None and client_gone():
+                            raise ConnectionAbortedError("client disconnected")
                         n_tok += 1
                         now = time.time()
                         if now - t_last >= 5.0:
@@ -810,6 +815,11 @@ class GlimmerWorkerBridge:
                         break
             finally:
                 if not done_seen:
+                    try:
+                        self.proc.stdin.write("CANCEL\n")
+                        self.proc.stdin.flush()
+                    except OSError:
+                        pass  # worker died; the drain below ends at once
                     for line in self.proc.stdout:
                         if line.strip().startswith("DONE"):
                             break
@@ -955,6 +965,14 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
             self.wfile.write(f"{len(raw):X}\r\n".encode("ascii") + raw + b"\r\n")
             self.wfile.flush()
 
+        def _client_gone(self) -> bool:
+            """True once the client has closed the connection."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
         def do_OPTIONS(self):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -1043,7 +1061,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
 
                         for (kind, payload), n_comp in guarded_glimmer_stream(
                             worker, tok, prompt_ids, max_tokens, tools,
-                            temperature, top_p, top_k, rep_pen, pres_pen,
+                            temperature, top_p, top_k, rep_pen, pres_pen, self._client_gone,
                         ):
                             if kind == "reasoning":
                                 delta = {"reasoning_content": payload}
@@ -1085,7 +1103,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     n_comp = 0
                     for (kind, payload), n_comp in guarded_glimmer_stream(
                         worker, tok, prompt_ids, max_tokens, tools,
-                        temperature, top_p, top_k, rep_pen, pres_pen,
+                        temperature, top_p, top_k, rep_pen, pres_pen, self._client_gone,
                     ):
                         if kind == "reasoning":
                             think_parts.append(payload)
