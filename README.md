@@ -53,7 +53,7 @@ Scored directly against the unquantized `meta-models/Muse-Glimmer-1.5-30B` BF16 
    ```
 5. Point any OpenAI client (Pi, Open WebUI, Continue, Cline, curl) at `http://127.0.0.1:19125/v1`.
 
-Requirements: Windows 10/11, NVIDIA RTX 30/40/50 series or A100 (`sm_80`, `sm_86`, `sm_89`, `sm_120a` native cubins built in; tuned and tested on RTX 5070 Ti, 30/40/A100 untested on hardware) with CUDA 13 driver, 16 GB+ VRAM, 16 GB+ system RAM, Python 3.10+ (stdlib only; `pillow` optional for vision).
+Requirements: Windows 10/11, NVIDIA RTX 30/40/50 series or A100 (`sm_80`, `sm_86`, `sm_89`, `sm_120a` native cubins built in; tuned and tested on RTX 5070 Ti, 30/40/A100 untested on hardware) with CUDA 13 driver, 16 GB+ VRAM, 16 GB+ system RAM, Python 3.10+ (stdlib only; `pillow` and `numpy` needed for vision).
 
 ---
 

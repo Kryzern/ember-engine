@@ -667,6 +667,10 @@ def _muse_smart_resize(width: int, height: int, patch_size: int = 28, max_tokens
     return pw * patch_size, ph * patch_size
 
 
+class ImageError(Exception):
+    """An image in the request cannot be used. Sent to the client as HTTP 400."""
+
+
 class GlimmerWorkerBridge:
     def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
         self.lock = threading.Lock()
@@ -684,8 +688,8 @@ class GlimmerWorkerBridge:
                     break
 
     def encode_image_url(self, url: str) -> int:
-        if _PILImage is None or _np is None or not url:
-            return 0
+        if _PILImage is None or _np is None:
+            raise ImageError("image input needs pillow and numpy on the server: pip install pillow numpy")
         try:
             raw_bytes = None
             if url.startswith("data:"):
@@ -696,7 +700,7 @@ class GlimmerWorkerBridge:
                 raw_bytes = open(url, "rb").read()
                 img = _PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
             else:
-                return 0
+                raise ImageError("image not found; use a data: URL or a path to an existing file")
 
             max_toks = int(os.environ.get("EMBER_IMG_MAX_TOKENS", "1024"))
             max_toks = max(16, min(4096, max_toks))
@@ -723,16 +727,18 @@ class GlimmerWorkerBridge:
                             print(f"[IMG] {img.width}x{img.height} -> {n_tok} tokens (hash={h_key})", flush=True)
                             return n_tok
                         if s == "IMG_ERR":
-                            print("[IMG] worker failed to encode image", flush=True)
-                            return 0
+                            raise ImageError("the worker could not encode the image")
             finally:
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+        except ImageError:
+            raise
         except Exception as e:
-            print(f"[IMG] encode_image_url error: {e}", flush=True)
-        return 0
+            print(f"[IMG] {e}", flush=True)
+            raise ImageError("could not read the image; it may be damaged or in an unsupported format") from e
+        raise ImageError("the worker stopped while encoding the image")
 
     def ensure_alive(self):
         rc = self.proc.poll()
@@ -1005,13 +1011,18 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         n_imgs += 1
                     return nt
 
-                prompt_text = render_glimmer_chat(
-                    messages=messages,
-                    tools=tools,
-                    reasoning_effort=reasoning_effort,
-                    response_format=response_format,
-                    on_image=_on_img,
-                )
+                try:
+                    prompt_text = render_glimmer_chat(
+                        messages=messages,
+                        tools=tools,
+                        reasoning_effort=reasoning_effort,
+                        response_format=response_format,
+                        on_image=_on_img,
+                    )
+                except ImageError as e:
+                    print(f"[IMG] {e}", flush=True)
+                    self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                    return
                 prompt_ids = tok.encode_with_specials(prompt_text)
                 print(
                     f"[REQ] prompt={len(prompt_ids)} max_tokens={max_tokens} temp={temperature} top_p={top_p} "
@@ -1144,6 +1155,8 @@ def main():
     ap.add_argument("--model-id", default="ember-glimmer-1.5-30b")
     args = ap.parse_args()
 
+    if _PILImage is None or _np is None:
+        print("[GLIMMER-SERVE] Image input is off: pip install pillow numpy", flush=True)
     tok = GlimmerBpeTokenizer(os.path.join(args.model, "tokenizer.json"))
     worker = GlimmerWorkerBridge(args.worker, args.model, args.max_context)
     srv = ThreadedHTTPServer((args.bind, args.port), make_handler(tok, worker, args.model_id))
