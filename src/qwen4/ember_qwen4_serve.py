@@ -358,6 +358,10 @@ class Qwen4BpeTokenizer:
 # -----------------------------------------------------------------------------
 # Native CUDA qwen4_worker.exe Process Bridge
 # -----------------------------------------------------------------------------
+class ImageError(Exception):
+    """An image in the request cannot be used. Sent to the client as HTTP 400."""
+
+
 class Qwen4WorkerBridge:
     def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
         self.lock = threading.Lock()
@@ -394,9 +398,19 @@ class Qwen4WorkerBridge:
         if not self.ready:
             raise RuntimeError("qwen4_worker.exe exited before READY")
 
+    def clear_images(self):
+        """Drop images the worker already holds for a request that will not be sent."""
+        with self.lock:
+            self.ensure_alive()
+            self.proc.stdin.write("IMG_CLEAR\n")
+            self.proc.stdin.flush()
+            for line in self.proc.stdout:
+                if line.startswith("IMG_OK"):
+                    break
+
     def encode_image_url(self, url: str) -> int:
-        if Image is None or not url:
-            return 0
+        if Image is None:
+            raise ImageError("image input needs pillow on the server: pip install pillow")
         try:
             if url.startswith("data:"):
                 b64 = url.split(",", 1)[1]
@@ -404,7 +418,7 @@ class Qwen4WorkerBridge:
             elif os.path.exists(url):
                 img = Image.open(url).convert("RGB")
             else:
-                return 0
+                raise ImageError("image not found; use a data: URL or a path to an existing file")
             # Resize to multiple of 32 (max side EMBER_IMG_MAX, default 896 -> ~28x17 patches; 384 lost too much detail for screenshot checks)
             w, h = img.size
             img_max = float(os.environ.get("EMBER_IMG_MAX", "896"))
@@ -431,15 +445,18 @@ class Qwen4WorkerBridge:
                         if line.startswith("IMG_OK "):
                             return int(line.split()[1])
                         if line == "IMG_ERR":
-                            return 0
+                            raise ImageError("the worker could not encode the image")
             finally:
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+        except ImageError:
+            raise
         except Exception as e:
-            print(f"[VISION] decode error: {e}", flush=True)
-        return 0
+            print(f"[VISION] {e}", flush=True)
+            raise ImageError("could not read the image; it may be damaged or in an unsupported format") from e
+        raise ImageError("the worker stopped while encoding the image")
 
     def generate_stream(
         self,
@@ -698,13 +715,19 @@ def make_handler(tok: Qwen4BpeTokenizer, worker: Qwen4WorkerBridge, model_id: st
                   f"rep={rep_pen} pres={pres_pen} effort={reasoning_effort} think_budget={think_budget or 'none'} "
                   f"tools={len(tools or [])}", flush=True)
 
-            prompt_ids = tok.encode_chat(
-                messages,
-                enable_thinking=enable_thinking,
-                worker=worker,
-                tools=tools,
-                reasoning_effort=reasoning_effort,
-            )
+            try:
+                prompt_ids = tok.encode_chat(
+                    messages,
+                    enable_thinking=enable_thinking,
+                    worker=worker,
+                    tools=tools,
+                    reasoning_effort=reasoning_effort,
+                )
+            except ImageError as e:
+                print(f"[VISION] {e}", flush=True)
+                worker.clear_images()
+                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                return
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
@@ -908,6 +931,8 @@ def main():
     ap.add_argument("--model-id", default="ember-4-35b-a3b")
     args = ap.parse_args()
 
+    if Image is None:
+        print("[SERVE] Image input is off: pip install pillow", flush=True)
     tok = Qwen4BpeTokenizer(os.path.join(args.model, "tokenizer.json"))
     worker = Qwen4WorkerBridge(args.worker, args.model, args.max_context)
     srv = ThreadedHTTPServer((args.bind, args.port), make_handler(tok, worker, args.model_id))
