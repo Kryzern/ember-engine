@@ -95,9 +95,10 @@ def main():
             sys.stderr.flush()
             stop = "error"
         suffix = "" if plan.get("old_done") else f" stop={stop}"
-        print(f"DONE {n} 123.45 (rounds=3 avg_acc=4.00){suffix}", flush=True)
+        # Logged before DONE: once the bridge reads DONE, a test may read the log.
         log.write(f"#done {n} {stop}\n")
         log.flush()
+        print(f"DONE {n} 123.45 (rounds=3 avg_acc=4.00){suffix}", flush=True)
     return 0
 
 
