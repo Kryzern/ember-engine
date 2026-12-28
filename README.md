@@ -150,7 +150,7 @@ Same `14.0 GB` GGUF on an RTX 5070 Ti (16 GB Windows), single stream:
 | Context on 16 GB Windows | **128K static (0 VRAM spill)** | partial offload |
 | Native Vision (`Q8_0` `mmproj`, 800×450) | **0.31 s, 0 MiB permanent VRAM** | 3.57 s (BF16 CPU) |
 
-1. Download `ember-serve.exe` and `ember.bat` from [Releases](https://github.com/Kryzern/ember-engine/releases/latest).
+1. Download `ember-serve.exe` and `ember.bat` from [Hugging Face](https://huggingface.co/Kryzern/ember-engine/tree/main).
 2. Download `Ember-2-Mini.gguf`, `dflash2-Inkling-2-Mini-IQ4_NL.gguf`, and optionally `mmproj-Inkling-2-Mini-Q8_0.gguf` from [`Kryzern/Ember-2-Mini-GGUF`](https://huggingface.co/Kryzern/Ember-2-Mini-GGUF).
 3. Run `ember.bat`.
 
