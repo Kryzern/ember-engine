@@ -168,6 +168,5 @@ src\glimmer\build_glimmer.cmd
 src\qwen4\build_worker.cmd
 
 :: Ember-2-Mini (GGUF + DFlash2 server)
-apps\ember-serve\build_serve_multi.cmd
-```
+apps\ember-serve\build_serve.cmd
 ```
