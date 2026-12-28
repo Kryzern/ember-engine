@@ -676,6 +676,7 @@ class GlimmerWorkerBridge:
         self.lock = threading.Lock()
         self.req_lock = threading.Lock()
         self.args = (worker_exe, model_dir, max_ctx)
+        self.max_ctx = max_ctx
         self._launch()
 
     def clear_images(self):
@@ -936,6 +937,21 @@ def guarded_glimmer_stream(worker, tok: GlimmerBpeTokenizer, prompt_ids: list[in
             if piece:
                 yield ("content", piece), n_comp
 
+    # Tokens that produced no event still count towards the limit
+    yield ("end", None), n_comp
+
+
+# Context kept free: the worker stops when a full 16-token round no longer fits, and
+# guarded_glimmer_stream may insert a few tokens of its own.
+CTX_RESERVE = 32
+
+
+def _finish_reason(n_comp: int, max_tokens: int, has_tool_calls: bool) -> str:
+    """Hitting the limit wins over tool calls: a call that was cut off may have incomplete arguments."""
+    if n_comp >= max_tokens:
+        return "length"
+    return "tool_calls" if has_tool_calls else "stop"
+
 
 # -----------------------------------------------------------------------------
 # OpenAI-Compatible HTTP Server (/health, /v1/models, /v1/chat/completions)
@@ -1030,6 +1046,16 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     flush=True,
                 )
 
+                room = worker.max_ctx - len(prompt_ids) - CTX_RESERVE
+                if room < 1:
+                    self._send_json(400, {"error": {
+                        "message": f"The prompt has {len(prompt_ids)} tokens and does not fit in the {worker.max_ctx} token context.",
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }})
+                    return
+                max_tokens = min(max_tokens, room)  # so running out of context also counts as "length"
+
                 cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
@@ -1056,6 +1082,8 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                             worker, tok, prompt_ids, max_tokens, tools,
                             temperature, top_p, top_k, rep_pen, pres_pen,
                         ):
+                            if kind == "end":
+                                break
                             if kind == "reasoning":
                                 delta = {"reasoning_content": payload}
                             elif kind == "content":
@@ -1076,7 +1104,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
 
                         done_chunk = {
                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tc_count > 0 else "stop"}],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": _finish_reason(n_comp, max_tokens, tc_count > 0)}],
                         }
                         self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
                         if include_usage:
@@ -1098,6 +1126,8 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         worker, tok, prompt_ids, max_tokens, tools,
                         temperature, top_p, top_k, rep_pen, pres_pen,
                     ):
+                        if kind == "end":
+                            break
                         if kind == "reasoning":
                             think_parts.append(payload)
                         elif kind == "content":
@@ -1116,7 +1146,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         msg["tool_calls"] = tool_calls
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                        "choices": [{"index": 0, "message": msg, "finish_reason": _finish_reason(n_comp, max_tokens, bool(tool_calls))}],
                         "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
                     })
 
