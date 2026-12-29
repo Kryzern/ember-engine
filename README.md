@@ -170,3 +170,22 @@ src\qwen4\build_worker.cmd
 :: Ember-2-Mini (GGUF + DFlash2 server)
 apps\ember-serve\build_serve.cmd
 ```
+
+## Building from source (Linux)
+
+Ember-Glimmer-1.5-30B only. Requires CUDA 12.0+ toolkit (12.8+ for `120a`), g++ 10+, and an `sm_80` or newer GPU. Tested on NVIDIA L4 (`sm_89`, CUDA 13.0, g++ 13.3); other targets build but are untested on hardware.
+
+```bash
+# Default: sm_89 (RTX 40 series, L4, L40S) -> src/glimmer/build/glimmer_worker
+src/glimmer/build_glimmer.sh
+
+# Other GPUs: 80 = A100, 86 = RTX 30 series, 120a = RTX 50 series; auto = the GPUs nvidia-smi reports
+EMBER_CUDA_ARCH=80,86,89 src/glimmer/build_glimmer.sh
+```
+
+Run from the repository root (the worker is found in `src/glimmer/build/`). Put the DFlash-2 assistant in `<model>/assistant` or point `EMBER_DFLASH2` at its `model.safetensors`:
+
+```bash
+EMBER_DFLASH2=Muse-Glimmer-1.5-30B-assistant-exl3-2.8bpw/model.safetensors \
+  python3 ember_glimmer_serve.py --model Ember-Glimmer-1.5-30B --max-context 131072
+```
