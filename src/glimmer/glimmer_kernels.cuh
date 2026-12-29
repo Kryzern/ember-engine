@@ -54,8 +54,12 @@ constexpr int   kDfTop       = 16;                  // candidates per drafted sl
 constexpr int   kCandMax     = 512;                 // sampling candidates of a row handed to the host, see GlCand
 constexpr int   kCandBins    = 2048;                // logit histogram that finds them
 
-constexpr int   kMaxVer      = 16;                  // verify rows = nodes of the speculative tree
-constexpr int   kTreeDepth   = 16;                  // depths 0..15 (the drafter proposes 15 tokens behind the anchor)
+#ifndef EMBER_COPY_ROWS
+#define EMBER_COPY_ROWS 32
+#endif
+constexpr int   kDraftRows   = 16;                  // nodes of the drafter's tree
+constexpr int   kMaxVer      = EMBER_COPY_ROWS;     // widest exact verify pass: copy rounds
+constexpr int   kTreeDepth   = kMaxVer;                  // deepest path: a whole copy round (drafter trees stay below kDraftRows)
 
 // Speculative tree of a verify pass. Node m is row m of the graph and KV slot p0 + m; its token stands at position
 // p0 + depth[m]. A parent always comes before its children, so the first W nodes are a valid tree for every W.
