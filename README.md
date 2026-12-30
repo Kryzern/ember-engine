@@ -212,3 +212,9 @@ Run from the repository root (the worker is found in `src/glimmer/build/`). Put 
 EMBER_DFLASH2=Muse-Glimmer-1.5-30B-assistant-exl3-2.8bpw/model.safetensors \
   python3 ember_glimmer_serve.py --model Ember-Glimmer-1.5-30B --max-context 131072
 ```
+
+The HTTP server loads the worker lazily by default (`EMBER_LAZY_LOAD=1`): it starts
+without occupying VRAM, and the worker is launched on the first request. After
+`EMBER_IDLE_UNLOAD_SECONDS` (default `600`) of inactivity the worker is unloaded and
+reloaded on the next request; set it to `0` to disable idle unload. `EMBER_LAZY_LOAD=0`
+restores eager startup.

@@ -1,6 +1,7 @@
 """Linux port of the Ember-Glimmer launcher and build scripts. No GPU needed:
 python3 -m unittest discover -s tests -p "test_*.py" -v
 """
+import base64
 import contextlib
 import http.client
 import io
@@ -122,15 +123,16 @@ class WorkerTestCase(unittest.TestCase):
         self.worker.chmod(0o755)
         self.log = self.dir / "cmds.log"
 
-    def bridge(self, mode="ok", replies=None, old_done=False, delay=0.0, max_ctx=4096):
+    def bridge(self, mode="ok", replies=None, old_done=False, delay=0.0, max_ctx=4096, **kwargs):
         plan = self.dir / "plan.json"
         plan.write_text(json.dumps({"mode": mode, "replies": replies or [{"ids": [1, 2, 3], "stop": "eos"}],
                                     "old_done": old_done, "delay": delay}))
-        env = mock.patch.dict(os.environ, FAKE_WORKER_PLAN=str(plan), FAKE_WORKER_LOG=str(self.log))
+        env = mock.patch.dict(os.environ, FAKE_WORKER_PLAN=str(plan), FAKE_WORKER_LOG=str(self.log),
+                              EMBER_LAZY_LOAD="0")
         env.start()
         self.addCleanup(env.stop)
         with quiet():
-            b = serve.GlimmerWorkerBridge(str(self.worker), str(self.dir), max_ctx)
+            b = serve.GlimmerWorkerBridge(str(self.worker), str(self.dir), max_ctx, **kwargs)
         self.addCleanup(b.close, 0.5)
         return b
 
@@ -159,6 +161,24 @@ class BridgeProcessTest(WorkerTestCase):
         b = self.bridge(replies=[{"ids": [4, 5], "stop": "eos"}], old_done=True)
         self.assertEqual(self.gen(b, [1], 10), [4, 5])
         self.assertIsNone(b.last_stop)
+
+    def test_malformed_t_line_raises_valueerror_and_worker_survives(self):
+        b = self.bridge(mode="malformed_t")
+        pid = b.proc.pid
+        with self.assertRaises(ValueError):
+            self.gen(b, [1], 10)
+        self.assertEqual(b.proc.pid, pid)  # not reaped/killed for a parse error
+        self.assertTrue(b.ready)
+        self.assertEqual(self.gen(b, [1], 10), [1, 2, 3])
+
+    def test_malformed_done_line_raises_valueerror_and_worker_survives(self):
+        b = self.bridge(mode="malformed_done")
+        pid = b.proc.pid
+        with self.assertRaises(ValueError):
+            self.gen(b, [1], 10)
+        self.assertEqual(b.proc.pid, pid)
+        self.assertTrue(b.ready)
+        self.assertEqual(self.gen(b, [1], 10), [1, 2, 3])
 
     def test_missing_binary(self):
         self.worker.unlink()
@@ -311,6 +331,238 @@ class HttpTest(WorkerTestCase):
         status, body = self.post(port, {"messages": self.MSG})
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(body)["error"]["code"], "context_length_exceeded")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+class LazyConfigTest(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(serve.parse_lazy_config({}), (True, 600))
+
+    def test_legacy_and_zero(self):
+        self.assertEqual(serve.parse_lazy_config({"EMBER_LAZY_LOAD": "0"}), (False, 600))
+        self.assertEqual(serve.parse_lazy_config({"EMBER_IDLE_UNLOAD_SECONDS": "0"}), (True, 0))
+
+    def test_invalid(self):
+        for env in ({"EMBER_LAZY_LOAD": "maybe"}, {"EMBER_IDLE_UNLOAD_SECONDS": "-1"},
+                    {"EMBER_IDLE_UNLOAD_SECONDS": "soon"}):
+            with self.assertRaises(ValueError, msg=str(env)):
+                serve.parse_lazy_config(env)
+
+    def test_init_parses_only_missing_args(self):
+        # Explicit lazy_load: a bogus EMBER_LAZY_LOAD env must not be read;
+        # idle still comes from its env var.
+        with mock.patch.dict(os.environ, {"EMBER_LAZY_LOAD": "bogus",
+                                          "EMBER_IDLE_UNLOAD_SECONDS": "42"}), quiet():
+            b = serve.GlimmerWorkerBridge("nonexistent", ".", 1024,
+                                          lazy_load=True, idle_unload_seconds=None)
+        self.assertTrue(b.lazy_load)
+        self.assertEqual(b.idle_unload_seconds, 42)
+        self.assertIsNone(b.proc)
+        # Explicit idle_unload_seconds: a bogus EMBER_IDLE_UNLOAD_SECONDS env
+        # must not be read; lazy still comes from its env var.
+        with mock.patch.dict(os.environ, {"EMBER_LAZY_LOAD": "1",
+                                          "EMBER_IDLE_UNLOAD_SECONDS": "soon"}), quiet():
+            b = serve.GlimmerWorkerBridge("nonexistent", ".", 1024,
+                                          lazy_load=None, idle_unload_seconds=600)
+        self.assertTrue(b.lazy_load)
+        self.assertEqual(b.idle_unload_seconds, 600)
+        self.assertIsNone(b.proc)
+        # Both explicit: neither env var is read at all.
+        with mock.patch.dict(os.environ, {"EMBER_LAZY_LOAD": "bogus",
+                                          "EMBER_IDLE_UNLOAD_SECONDS": "soon"}), quiet():
+            b = serve.GlimmerWorkerBridge("nonexistent", ".", 1024,
+                                          lazy_load=True, idle_unload_seconds=7)
+        self.assertTrue(b.lazy_load)
+        self.assertEqual(b.idle_unload_seconds, 7)
+
+
+@unittest.skipUnless(POSIX, "fake worker is a POSIX script")
+class LazyIdleTest(WorkerTestCase):
+    def test_lazy_start_and_first_request(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=600)
+        self.assertIsNone(b.proc)
+        self.assertFalse(b.ready)
+        self.assertEqual(self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0), [1, 2, 3])
+        self.assertTrue(b.ready)
+        pid = b.proc.pid
+        self.assertEqual(self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0), [1, 2, 3])
+        self.assertEqual(b.proc.pid, pid)  # warm request reuses the worker
+
+    def test_idle_unload_then_reload(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=1)
+        self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0)
+        first_pid = b.proc.pid
+        with quiet():
+            b.start_watchdog()
+        try:
+            deadline = time.monotonic() + 10
+            while b.proc is not None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertIsNone(b.proc)
+            self.assertFalse(b.ready)
+            self.assertFalse(pid_alive(first_pid))
+        finally:
+            with quiet():
+                b.stop_watchdog()
+        self.assertEqual(self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0), [1, 2, 3])
+        self.assertNotEqual(b.proc.pid, first_pid)
+
+    def test_disabled_unload_starts_no_watchdog(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=0)
+        with quiet():
+            b.start_watchdog()
+        self.assertIsNone(b._watchdog_thread)
+
+    def test_long_generation_not_unloaded(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=1, delay=0.15,
+                        replies=[{"ids": list(range(20)), "stop": "eos"}])
+        with quiet():
+            b.start_watchdog()
+        try:
+            self.assertEqual(len(self.gen(b, [1], 20, 0.0, 1.0, 1, 1.0, 0.0)), 20)
+            self.assertIsNotNone(b.proc)
+            self.assertTrue(b.ready)
+        finally:
+            with quiet():
+                b.stop_watchdog()
+
+    def test_close_after_idle_unload_is_idempotent(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=600)
+        self.assertIsNone(b.close())  # never loaded
+        self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0)
+        self.assertEqual(b.close(timeout=5), 0)
+        self.assertIsNone(b.proc)
+        self.assertEqual(b.close(), 0)
+
+    def test_close_during_generate_stream(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=600, delay=0.05,
+                        replies=[{"ids": list(range(20)), "stop": "eos"}])
+        results, errors = [], []
+
+        def run():
+            try:
+                for tok in b.generate_stream([1], 1000):
+                    results.append(tok)
+            except BaseException as e:  # noqa: BLE001 - asserted below
+                errors.append(e)
+
+        t = threading.Thread(target=run)
+        t.start()
+        deadline = time.monotonic() + 5
+        while len(results) < 3 and t.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(results), 3, "generation never got going")
+        pid = b.proc.pid
+        self.assertEqual(b.close(timeout=5), 0)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        # No AttributeError from dereferencing a proc that close() cleared;
+        # the stream either ends via DONE/cancel or raises WorkerError.
+        self.assertFalse(any(isinstance(e, AttributeError) for e in errors), errors)
+        self.assertTrue(all(isinstance(e, serve.WorkerError) for e in errors), errors)
+        self.assertIsNone(b.proc)
+        self.assertFalse(b.ready)
+        self.assertFalse(pid_alive(pid))
+        # Next request relaunches a fresh worker.
+        self.assertEqual(self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0), [0, 1, 2, 3, 4])
+
+    def test_concurrent_first_requests_single_worker(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=600, delay=0.02)
+        launches = []
+        orig_launch = b._launch
+
+        def counting_launch():
+            launches.append(1)
+            return orig_launch()
+
+        b._launch = counting_launch  # ensure_alive() calls self._launch()
+        results, errors = [None] * 4, []
+
+        def run(idx):
+            try:
+                results[idx] = list(b.generate_stream([1], 10))
+            except BaseException as e:  # noqa: BLE001 - asserted below
+                errors.append(e)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        first_pid = None
+        deadline = time.monotonic() + 5
+        while first_pid is None and time.monotonic() < deadline:
+            if b.proc is not None:
+                first_pid = b.proc.pid
+            time.sleep(0.01)
+        for t in threads:
+            t.join(10)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [[1, 2, 3]] * 4)
+        self.assertEqual(len(launches), 1, "concurrent first requests launched more than one worker")
+        self.assertIsNotNone(first_pid)
+        self.assertIsNotNone(b.proc)
+        self.assertEqual(b.proc.pid, first_pid)
+
+    def test_launch_failure_then_retry(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=600, mode="die_before_ready")
+        with self.assertRaises(serve.WorkerError) as cm:
+            self.gen(b, [1], 5)
+        self.assertEqual(cm.exception.returncode, 3)
+        self.assertFalse(b.ready)
+        dead_pid = b.proc.pid if b.proc is not None else None
+        (self.dir / "plan.json").write_text(json.dumps(
+            {"mode": "ok", "replies": [{"ids": [1, 2, 3], "stop": "eos"}],
+             "old_done": False, "delay": 0.0}))
+        self.assertEqual(self.gen(b, [1], 5, 0.0, 1.0, 1, 1.0, 0.0), [1, 2, 3])
+        self.assertTrue(b.ready)
+        if dead_pid is not None:
+            self.assertNotEqual(b.proc.pid, dead_pid)
+
+    @unittest.skipUnless(serve._PILImage is not None and serve._np is not None,
+                         "needs pillow and numpy")
+    def test_encode_and_clear_images_under_lazy(self):
+        b = self.bridge(lazy_load=True, idle_unload_seconds=600)
+        self.assertIsNone(b.proc)
+        with quiet():
+            b.clear_images()  # first use launches the worker
+        self.assertTrue(b.ready)
+        pid = b.proc.pid
+        img = serve._PILImage.new("RGB", (28, 28), color=(10, 20, 30))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        with quiet():
+            n_tok = b.encode_image_url(url)
+        self.assertEqual(n_tok, 7)  # fake worker's IMG_OK stub
+        self.assertEqual(b.proc.pid, pid)
+        with quiet():
+            b.clear_images()
+        self.assertEqual(b.proc.pid, pid)
+        self.assertIn("CLEAR_IMGS", self.logged())
+        self.assertTrue(any(l.startswith("IMG ") for l in self.logged()))
+
+    def test_concurrent_close_single_flight(self):
+        b = self.bridge(mode="ignore_quit")
+        pid = b.proc.pid
+        rcs = []
+
+        def run():
+            rcs.append(b.close(timeout=0.5))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(len(rcs), 2)
+        self.assertEqual(rcs[0], rcs[1])  # second caller waited and got the first rc
+        self.assertIsNotNone(rcs[0])
+        self.assertEqual(b.exit_method, "terminate")
+        self.assertIsNone(b.proc)
+        self.assertFalse(b.ready)
+        self.assertFalse(pid_alive(pid))
+        self.assertEqual(b.close(), rcs[0])
 
 
 # --------------------------------------------------------------------------------------------------------------------
