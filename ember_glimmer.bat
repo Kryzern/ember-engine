@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem Ember v2.2 quick launcher for Ember-Glimmer-1.5-30B (Muse-Glimmer-1.5-30B EXL3 + DFlash-2 + zero-VRAM vision).
+rem Ember v2.3 quick launcher for Ember-Glimmer-1.5-30B (Muse-Glimmer-1.5-30B EXL3 + DFlash-2 + zero-VRAM vision).
 rem Usage: ember_glimmer.bat [model_dir] [context]
 cd /d "%~dp0"
 
@@ -40,5 +40,5 @@ if not exist "%MODEL_DIR%\config.json" (
     pause & exit /b 1
 )
 
-echo Starting Ember Engine v2.2.0 (Ember-Glimmer-1.5-30B, ctx=%CTX%) on http://127.0.0.1:%EMBER_GLIMMER_PORT%/v1 ...
+echo Starting Ember Engine v2.3.0 (Ember-Glimmer-1.5-30B, ctx=%CTX%) on http://127.0.0.1:%EMBER_GLIMMER_PORT%/v1 ...
 python "%SERVE%" --model "%MODEL_DIR%" --worker "%WORKER%" --max-context %CTX% --port %EMBER_GLIMMER_PORT% --bind 127.0.0.1

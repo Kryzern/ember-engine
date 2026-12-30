@@ -2,8 +2,9 @@
 
 # Ember Engine
 
-A standalone Windows CUDA inference engine built for running large local models fast on 16 GB consumer GPUs:
+A standalone CUDA inference engine built for running large local models fast on 16 GB consumer GPUs. Windows for all models, Linux for Ember-Glimmer-1.5-30B:
 
+- **v2.3.0 (Ember-Glimmer-1.5-30B only):** Linux CUDA support, and an experimental copy mode that makes full-file rewrites about 2x faster (off by default).
 - **v2.2.0 ([Ember-Glimmer-1.5-30B](https://huggingface.co/Kryzern/Ember-Glimmer-1.5-30B), `Muse-Glimmer-1.5-30B` EXL3):** Bandwidth-saturated dense EXL3 kernels, 16-node DFlash-2 speculative tree with lossless 1-bit block-screen draft `lm_head`, lossless stochastic `top_p` tree rejection sampling, up to 262K hybrid SWA + Q4 KV context, and zero-VRAM on-demand 6-bpw EXL3 vision.
 - **v2.1.0 ([Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B), `Qwen4-35B-A3B` EXL3):** Mixed-precision EXL3 MoE kernels, 1024-token INT8 wide prefill, up to 128K Q4 KV with QSA sparse indexing, optional DFlash2 8-token block drafter (with `M_VER=3` MTP fallback and Qwen `1207` `mtp6` override support), and lazy vision with 128-image LRU caching.
 - **v1.x ([Ember-2-Mini](https://huggingface.co/Kryzern/Ember-2-Mini-GGUF), `Inkling-2-Mini` GGUF):** `IQ4_NL` DFlash2 speculative decoding, static 128K context on 16 GB, and `0.3s` native vision.
@@ -11,6 +12,28 @@ A standalone Windows CUDA inference engine built for running large local models 
 ---
 
 ## Ember-Glimmer-1.5-30B (`Muse-Glimmer-1.5-30B` EXL3) on RTX 5070 Ti (16 GB Windows)
+
+### v2.3.0: Linux support and copy mode
+
+**Linux:** the Glimmer worker and server now build and run on Linux, contributed by [@noegng](https://github.com/noegng) in [#10](https://github.com/Kryzern/ember-engine/pull/10). See [Building from source (Linux)](#building-from-source-linux).
+
+**Copy mode (experimental, off by default):** when the model repeats a passage that is already in the conversation, such as the unchanged parts of a file it is rewriting, Ember takes those tokens from the earlier passage and verifies them 32 at a time instead of drafting them. The full model still checks every token. To turn it on, set this before starting the server:
+
+```cmd
+set EMBER_COPY=16
+```
+
+The number is the shortest match, in tokens, that starts a copy. Unset or `0` turns it off.
+
+| 8 full-file rewrites, RTX 5070 Ti (Windows) | Copy mode off | Copy mode on |
+|---|---:|---:|
+| Greedy | 370 tok/s | **789 tok/s** |
+| Default sampling (`temp 1.0`, `top_p 0.95`, `top_k 64`) | 365 tok/s | **754 tok/s** |
+
+- It only helps when long passages repeat. Thinking, new code, chat and small search-and-replace edits do not get faster.
+- Greedy output was token-for-token identical with it on and off in all 8 rewrites.
+- Requests with a repetition or presence penalty do not use it.
+- Tested on an RTX 5070 Ti on Windows only. **Untested on Linux** and on other GPUs.
 
 ### v2.2.0: Dense 30B EXL3 engine, 16-node DFlash-2 tree, and zero-VRAM 6-bpw vision
 
@@ -169,4 +192,23 @@ src\qwen4\build_worker.cmd
 
 :: Ember-2-Mini (GGUF + DFlash2 server)
 apps\ember-serve\build_serve.cmd
+```
+
+## Building from source (Linux)
+
+Ember-Glimmer-1.5-30B only. Requires CUDA 12.0+ toolkit (12.8+ for `120a`), g++ 10+, and an `sm_80` or newer GPU. Tested on NVIDIA L4 (`sm_89`, Ubuntu 24.04, CUDA 13.0) and RTX 5060 Ti 16 GB (`sm_120a`, Debian 13, CUDA 13.4). Copy mode (`EMBER_COPY`) is untested on Linux.
+
+```bash
+# Default: sm_89 (RTX 40 series, L4, L40S) -> src/glimmer/build/glimmer_worker
+src/glimmer/build_glimmer.sh
+
+# Other GPUs: 80 = A100, 86 = RTX 30 series, 120a = RTX 50 series; auto = the GPUs nvidia-smi reports
+EMBER_CUDA_ARCH=80,86,89 src/glimmer/build_glimmer.sh
+```
+
+Run from the repository root (the worker is found in `src/glimmer/build/`). Put the DFlash-2 assistant in `<model>/assistant` or point `EMBER_DFLASH2` at its `model.safetensors`:
+
+```bash
+EMBER_DFLASH2=Muse-Glimmer-1.5-30B-assistant-exl3-2.8bpw/model.safetensors \
+  python3 ember_glimmer_serve.py --model Ember-Glimmer-1.5-30B --max-context 131072
 ```

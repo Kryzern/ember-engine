@@ -711,7 +711,7 @@ void gl_df_tree_kernel(
     const int32_t* __restrict__ cand, const float* __restrict__ val, const float* __restrict__ hproj,
     const uint16_t* __restrict__ pred, const uint16_t* __restrict__ rows, const GlDraftCtl* __restrict__ ctl,
     int32_t* __restrict__ toks, GlTree* __restrict__ tree, GlDraft* __restrict__ out, bool softcap_post, bool linear) {
-    constexpr int N = kMaxVer;
+    constexpr int N = kDraftRows;
     __shared__ float   key[kDfRank], score[kDfTop], front[N * kDfTop], bv[N * kDfTop / 32], np[N];
     __shared__ int     bi[N * kDfTop / 32], depth[N], row_of[N];
     __shared__ float   qw[N][kDfTop], opt[N]; // sampled trees: weights of the children not drawn yet, value of the next one

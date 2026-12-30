@@ -33,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 namespace ember::glimmer {
 
@@ -150,8 +151,8 @@ struct GlimmerRunner {
     float df_q_beta      = 9.0f;
 
     // Supported verify widths (set via EMBER_DFLASH2_WIDTH or DFSET)
-    static constexpr int kVerWidths[]  = {2, 8, 16};
-    static constexpr int kNumVer       = 3;
+    static constexpr int kVerWidths[]  = {2, 8, 16, kMaxVer}; // the last one is for copy rounds only
+    static constexpr int kNumVer       = 4;
     static constexpr int kCtxWidths[]  = {4, 8, 16};
     static constexpr int kNumCtx       = 3;
     bool    fast_attn     = true;         // 1-part INT8-QK/FP16-PV TC decode attention (EMBER_ATTN_FAST=0 for 2-part PRECISE)
@@ -390,6 +391,39 @@ struct GlimmerRunner {
         return true;
     }
 
+    // Fails before the multi-GiB load when the GPU is missing, too old (the kernels need mma.sync / cp.async, sm_80+),
+    // or when the binary carries no cubin/PTX for it (e.g. built for sm_120a only and run on an L4 = sm_89).
+    static bool check_device() {
+        int n_dev = 0, dev = 0, rt = 0, drv = 0;
+        cudaError_t err = cudaGetDeviceCount(&n_dev);
+        if (err != cudaSuccess || n_dev == 0) {
+            std::fprintf(stderr, "[GLIMMER] No CUDA device: %s\n", err != cudaSuccess ? cudaGetErrorString(err) : "0 devices");
+            return false;
+        }
+        cudaGetDevice(&dev);
+        cudaDeviceProp prop{};
+        cudaGetDeviceProperties(&prop, dev);
+        cudaRuntimeGetVersion(&rt);
+        cudaDriverGetVersion(&drv);
+        std::fprintf(stderr, "[GLIMMER] Device %d: %s sm_%d%d, %.2f GiB, %d SMs | CUDA runtime %d.%d, driver %d.%d\n",
+                     dev, prop.name, prop.major, prop.minor, prop.totalGlobalMem / (double)(1ULL << 30),
+                     prop.multiProcessorCount, rt / 1000, (rt % 1000) / 10, drv / 1000, (drv % 1000) / 10);
+        if (prop.major < 8) {
+            std::fprintf(stderr, "[GLIMMER] sm_%d%d is not supported: Ampere (sm_80) or newer is required\n", prop.major, prop.minor);
+            return false;
+        }
+        cudaFuncAttributes fa{};
+        err = cudaFuncGetAttributes(&fa, gl_add_pos_const_kernel);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[GLIMMER] This build has no kernel image for sm_%d%d (%s). Rebuild with "
+                         "-gencode arch=compute_%d%d,code=sm_%d%d (Linux: EMBER_CUDA_ARCH=%d%d build_glimmer.sh)\n",
+                         prop.major, prop.minor, cudaGetErrorString(err),
+                         prop.major, prop.minor, prop.major, prop.minor, prop.major, prop.minor);
+            return false;
+        }
+        return true;
+    }
+
     bool init(const std::string& model_dir, int max_ctx) {
         if (const char* sd = std::getenv("EMBER_SEED")) {
             rng.seed((uint32_t)std::strtoul(sd, nullptr, 10));
@@ -403,6 +437,7 @@ struct GlimmerRunner {
         }
         model_dir_path = model_dir;
         max_seq = (max_ctx + 15) & ~15; // attention reads whole 16-key tiles
+        if (!check_device()) return false;
         if (!load_glimmer_exl3_model(model_dir, model)) return false;
         cudaStreamCreate(&stream);
         int dev = 0;
@@ -446,7 +481,7 @@ struct GlimmerRunner {
         if (const char* ts = std::getenv("EMBER_DFLASH2_TAP_SHIFT")) tap_shift = std::atoi(ts);
         const int base_taps[5] = {1, 13, 25, 37, 49};
         for (int s = 0; s < 5; ++s) tap_layers[s] = std::min(kLayers - 1, std::max(0, base_taps[s] + tap_shift));
-        if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) df_width = std::atoi(fw) > 0 ? std::atoi(fw) : kMaxVer;
+        if (const char* fw = std::getenv("EMBER_DFLASH2_WIDTH")) df_width = std::atoi(fw) > 0 ? std::atoi(fw) : kDraftRows;
         if (const char* be = std::getenv("EMBER_DFLASH2_BETA")) df_beta = (float)std::atof(be);
         if (const char* bs = std::getenv("EMBER_DFLASH2_BETA_SLOPE")) df_beta_slope = (float)std::atof(bs);
         if (const char* qb = std::getenv("EMBER_DFLASH2_QBETA")) df_q_beta = std::max(0.01f, (float)std::atof(qb));
@@ -532,6 +567,11 @@ struct GlimmerRunner {
         }
 
         capture_graphs();
+        if (graph_failed) return false;
+        if (cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            std::fprintf(stderr, "[GLIMMER] CUDA error during init: %s\n", cudaGetErrorString(err));
+            return false;
+        }
 
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
@@ -876,15 +916,26 @@ struct GlimmerRunner {
         cudaGraphLaunch(graph(p, r), stream);
     }
 
+    // A failed capture used to leave a null graph that later launches silently skip (garbage tokens, no error).
+    bool graph_failed = false;
+
     template <typename Fn>
     cudaGraphExec_t capture(Fn&& fn) {
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ex = nullptr;
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-        fn();
-        cudaStreamEndCapture(stream, &g);
-        cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
-        cudaGraphDestroy(g);
+        cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        if (err == cudaSuccess) {
+            fn();
+            err = cudaStreamEndCapture(stream, &g);
+        }
+        if (err == cudaSuccess) err = cudaGraphInstantiate(&ex, g, 0ull); // CUDA 12+ signature (C++20 needs nvcc 12)
+        if (g) cudaGraphDestroy(g);
+        if (err != cudaSuccess || !ex) {
+            if (!graph_failed)
+                std::fprintf(stderr, "[GLIMMER] CUDA graph capture failed: %s\n", cudaGetErrorString(err));
+            graph_failed = true;
+            cudaGetLastError(); // clear the sticky launch error so the message above stays the first one
+        }
         return ex;
     }
 
@@ -933,6 +984,7 @@ struct GlimmerRunner {
             define(ex_ver[0], [this]() { record_forward_m<2,  true, true>(); });
             define(ex_ver[1], [this]() { record_forward_m<8,  true, true>(); });
             define(ex_ver[2], [this]() { record_forward_m<16, true, true>(); });
+            if (copy_min > 0) define(ex_ver[3], [this]() { record_forward_m<kMaxVer, true, true>(); });
 
             ex_df_draft = capture([this]() { record_df_block(); record_df_head(); record_df_select(); });
             ex_df_ctx[0] = capture([&]() { df.record_context<4>(stream, d_taps_m, d_df_pos, d_df_valid, d_row_map); });
@@ -1234,7 +1286,55 @@ struct GlimmerRunner {
     // Queue a whole round for anchor `tok0` at `p0`: draft a tree of 16 nodes, verify it, read both back. Never blocks. The
     // width is fixed beforehand, so the GPU goes from draft to verification without the host. (It also has to be: a width that
     // depends on the tokens of a sampled tree would change their distribution.)
+    // Copy mode: when the text so far ends like an earlier passage, the tokens behind that passage are the draft and
+    // the drafter is skipped. The verify pass is the same one, so the output cannot change. EMBER_COPY = shortest match (0: off).
+    struct CopyIndex {
+        static constexpr int K = 8, kLook = 64, kMaxMatch = 512;
+        std::vector<int32_t> h; std::vector<int> prev; std::unordered_map<uint64_t, int> head;
+        static uint64_t mix(uint64_t k, int32_t t) { return (k ^ (uint32_t)t) * 0x9E3779B97F4A7C15ull + 0x7F4A7C15ull; }
+        void clear() { h.clear(); prev.clear(); head.clear(); }
+        void push(int32_t t) {
+            h.push_back(t); prev.push_back(-1);
+            if ((int)h.size() < K) return;
+            uint64_t k = 0; for (size_t i = h.size() - K; i < h.size(); ++i) k = mix(k, h[i]);
+            auto [it, fresh] = head.try_emplace(k, (int)h.size() - 1);
+            if (!fresh) { prev.back() = it->second; it->second = (int)h.size() - 1; }
+        }
+        // Longest earlier match of (h, next): returns the position behind it and its length
+        int find(int32_t next, int& len) const {
+            len = 0; const int n = (int)h.size(); if (n < K) return -1;
+            uint64_t k = 0; for (int i = n - K + 1; i < n; ++i) k = mix(k, h[i]);
+            const auto it = head.find(mix(k, next)); int at = -1, e = it == head.end() ? -1 : it->second;
+            for (int look = 0; e >= 0 && look < kLook; ++look, e = prev[e]) {
+                if (h[e] != next || e + 1 >= n) continue;
+                int l = 1; while (l < kMaxMatch && l <= e && h[e - l] == h[n - l]) ++l;
+                if (l > len) { len = l; at = e + 1; }
+            }
+            return at;
+        }
+    } copy_ix;
+    int copy_min = std::getenv("EMBER_COPY") ? std::atoi(std::getenv("EMBER_COPY")) : 0, copy_rounds = 0, copy_kept = 0;
+    int copy_need = 0; // match length asked for right now: doubles after a poor copy round, falls back to copy_min after a good one
+    bool copy_live = false;
+    // Queue a verify pass on a copied draft. h_draft is free here: the host has already walked the last round.
+    bool queue_copy_round(int32_t tok0, int p0, const GlGenParams& g) {
+        copy_live = false;
+        if (copy_min <= 0 || g.penalties()) return false;
+        int len; const int at = copy_ix.find(tok0, len);
+        if (at < 0 || len < std::max(copy_min, copy_need)) return false;
+        const int wi = kNumVer - 1, W = kVerWidths[wi];
+        h_draft->tree.set_linear(); h_draft->toks[0] = tok0;
+        for (int k = 1; k < W; ++k) h_draft->toks[k] = at + k - 1 < (int)copy_ix.h.size() ? copy_ix.h[at + k - 1] : 0;
+        cudaMemcpyAsync(d_toks, h_draft->toks, (size_t)W * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        set_linear_tree();
+        launch_pass(ex_ver[wi], p0, W);
+        queue_choice(W, g);
+        cudaStreamQuery(stream);
+        round_queued = true; queued_tok = tok0; queued_pos = p0; copy_live = true;
+        return true;
+    }
     void queue_round(int32_t tok0, int p0, const GlGenParams& g) {
+        if (queue_copy_round(tok0, p0, g)) return;
         GlDraftCtl ctl{df_beta, df_beta_slope, 0.0f, 0};
         if (g.stochastic()) { ctl.q_beta = df_q_beta; ctl.seed = (uint64_t)rng() << 32; ctl.seed |= rng(); }
         gl_begin_draft_kernel<<<1, 1, 0, stream>>>(d_df_toks, tok0, d_df_pos, p0, df.d_ctl, ctl);
@@ -1249,7 +1349,7 @@ struct GlimmerRunner {
     }
     int width_index() const {
         int wi = 0;
-        while (wi < kNumVer - 1 && kVerWidths[wi] < df_width) ++wi;
+        while (wi < kNumVer - 2 && kVerWidths[wi] < df_width) ++wi;
         return wi;
     }
 
@@ -1309,7 +1409,7 @@ struct GlimmerRunner {
         cudaStreamSynchronize(stream);
         round_queued = false;
 
-        const int W = kVerWidths[width_index()];
+        const int W = copy_live ? kVerWidths[kNumVer - 1] : kVerWidths[width_index()];
         const GlDraft& dr = *h_draft;
         GlPath path;
         bool   moved = false, stop = false;
@@ -1320,7 +1420,11 @@ struct GlimmerRunner {
             moved |= cur != k;
             stop  |= is_stop(dr.toks[cur]);
             int next = -1;
-            if (g.stochastic()) {
+            if (g.stochastic() && copy_live) { // fixed proposal: go on only if the target's own sample is the copied token
+                target_distribution(cur, g, false, target);
+                out_bonus = sample(cur, g.temp, target);
+                if (cur + 1 < W && dr.toks[cur + 1] == out_bonus) next = cur + 1;
+            } else if (g.stochastic()) {
                 next = sample_child(cur, W, g, out_bonus);
             } else {
                 out_bonus = h_pred_id[cur];
@@ -1330,12 +1434,17 @@ struct GlimmerRunner {
             cur = next;
         }
         const int n_acc = path.n;
+        if (copy_min > 0) { for (int k = 0; k < n_acc; ++k) copy_ix.push(out_acc[k]); if (copy_live) { ++copy_rounds; copy_kept += n_acc; if (n_acc < 14) copy_need = std::min(96, std::max(copy_min, copy_need) * 2); else if (n_acc >= 20) copy_need = copy_min; } }
 
         // Slots p0 + n_acc .. p0 + W - 1 are simply overwritten by the next pass
         pos = p0 + n_acc;
         if (moved) gl_kv_compact_kernel<<<kLayers, 128, 0, stream>>>(GlCompact{kv.d_swa_k, kv.d_swa_v, kv.full(0), kv.full(1)}, path, p0);
-        commit_round(p0, path);
-        launch_df_ctx(n_acc);
+        for (int at = 0; at < n_acc; at += kDraftRows) { // the drafter takes its context 16 rows at a time
+            GlPath part; part.n = std::min(kDraftRows, n_acc - at);
+            for (int k = 0; k < part.n; ++k) part.node[k] = path.node[at + k];
+            commit_round(p0 + at, part);
+            launch_df_ctx(part.n);
+        }
         if (g.penalties()) gl_commit_history_kernel<<<1, 1, 0, stream>>>(d_last, d_toks, step0, path);
         // The next anchor is known: keep the GPU busy while the host streams this round's tokens.
         if (max_rem - n_acc > 1 && !stop && !is_stop(out_bonus) && round_fits()) queue_round(out_bonus, pos, g);
@@ -1467,7 +1576,7 @@ struct GlimmerRunner {
         double g1 = bench_ms([&]() { restore_p(); launch_pass(ex_step1, pos, 1); }, 20);
         std::printf("KPROF graph_M1=%.3f ms (%.2f tok/s)\n", g1, 1000.0 / g1);
         if (use_df) {
-            for (int wi = 0; wi < kNumVer; ++wi) {
+            for (int wi = 0; wi < (copy_min > 0 ? kNumVer : kNumVer - 1); ++wi) {
                 double gm = bench_ms([&]() { restore_p(); launch_pass(ex_ver[wi], pos, kVerWidths[wi]); }, 12);
                 std::printf("KPROF graph_M%d=%.3f ms (%.2f ms/row)\n", kVerWidths[wi], gm, gm / kVerWidths[wi]);
             }
@@ -1614,11 +1723,20 @@ struct GlimmerRunner {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: glimmer_worker.exe <model_dir> [max_ctx=131072]\n");
+        std::fprintf(stderr, "Usage: glimmer_worker <model_dir> [max_ctx=131072]\n");
         return 1;
     }
     const std::string model_dir = argv[1];
-    const int max_ctx = (argc >= 3) ? std::atoi(argv[2]) : 131072;
+    int max_ctx = 131072;
+    if (argc >= 3) {
+        char* end = nullptr;
+        const long v = std::strtol(argv[2], &end, 10);
+        if (end == argv[2] || *end != '\0' || v < 64 || v > (1L << 30)) {
+            std::fprintf(stderr, "[GLIMMER] Invalid max_ctx '%s' (expected an integer >= 64)\n", argv[2]);
+            return 1;
+        }
+        max_ctx = (int)v;
+    }
 
     ember::glimmer::GlimmerRunner runner;
     if (!runner.init(model_dir, max_ctx)) {
@@ -1654,7 +1772,7 @@ int main(int argc, char** argv) {
             float beta = 0.0f, q_beta = 0.0f, bslope = 0.0f;
             runner.df_width = 0;
             iss >> runner.df_width;
-            if (runner.df_width <= 0) runner.df_width = ember::glimmer::kMaxVer;
+            if (runner.df_width <= 0) runner.df_width = ember::glimmer::kDraftRows;
             if (iss >> beta && beta > 0.0f) runner.df_beta = beta;
             if (iss >> q_beta && q_beta > 0.0f) runner.df_q_beta = q_beta;
             if (iss >> bslope) runner.df_beta_slope = bslope;
@@ -1797,7 +1915,9 @@ int main(int argc, char** argv) {
             int32_t id;
             while (iss >> id) prompt.push_back(id);
             if (prompt.empty() || (int)prompt.size() >= runner.max_seq - 2 || max_new <= 0) {
-                std::printf("DONE 0 0.0\n");
+                std::fprintf(stderr, "[GLIMMER] Rejected %s: prompt=%zu tokens, max_new=%d, max_ctx=%d\n",
+                             cmd.c_str(), prompt.size(), max_new, runner.max_seq);
+                std::printf("DONE 0 0.0 stop=invalid\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -1813,6 +1933,7 @@ int main(int argc, char** argv) {
             }
             if (g.stochastic()) next_tok = runner.choose_next(g); // penalties have nothing to act on yet
 
+            if (runner.copy_min > 0) { runner.copy_ix.clear(); for (int32_t t : prompt) runner.copy_ix.push(t); runner.copy_rounds = runner.copy_kept = 0; runner.copy_need = runner.copy_min; }
             std::vector<int32_t> executed = prompt;
             std::vector<int32_t> gen_toks;
             gen_toks.reserve(std::min(max_new, 16384));
@@ -1838,10 +1959,14 @@ int main(int argc, char** argv) {
 
             auto g0 = std::chrono::steady_clock::now();
             int n_gen = 0, n_rounds = 0, sum_acc = 0;
+            // Why generation ended, last field of DONE: eos | length (max_new) | ctx (max_ctx reached) | loop (guard)
+            // | cancel (CANCEL from the server) | error (CUDA fault, set below)
+            const char* stop_reason = "length";
 
             if (runner.use_df) {
                 while (n_gen < max_new) {
-                    if (runner.is_stop(next_tok) || commands.cancelled()) break;
+                    if (runner.is_stop(next_tok)) { stop_reason = "eos"; break; }
+                    if (commands.cancelled()) { stop_reason = "cancel"; break; }
                     if (n_gen == 0) {
                         std::printf("T %d\n", next_tok);
                         std::fflush(stdout);
@@ -1849,6 +1974,7 @@ int main(int argc, char** argv) {
                     if (n_gen + 1 >= max_new || !runner.round_fits()) {
                         if (n_gen != 0) { std::printf("T %d\n", next_tok); std::fflush(stdout); }
                         ++n_gen;
+                        stop_reason = n_gen >= max_new ? "length" : "ctx";
                         break;
                     }
                     int32_t acc[ember::glimmer::kMaxVer];
@@ -1861,7 +1987,7 @@ int main(int argc, char** argv) {
                     bool hit_eos = false;
                     for (int k = 0; k < n_acc && n_gen < max_new; ++k) {
                         const int32_t t = acc[k];
-                        if (runner.is_stop(t)) { hit_eos = true; break; }
+                        if (runner.is_stop(t)) { hit_eos = true; stop_reason = "eos"; break; }
                         if (n_gen != 0) std::printf("T %d\n", t);
                         gen_toks.push_back(t);
                         ++n_gen;
@@ -1870,18 +1996,21 @@ int main(int argc, char** argv) {
                     if (hit_eos) break;
                     if ((n_rounds & 3) == 0 && has_deathloop() > 0) {
                         std::fprintf(stderr, "[LOOP-GUARD] broke repetition cycle at n_gen=%d\n", n_gen);
+                        stop_reason = "loop";
                         break;
                     }
                     next_tok = bonus_tok;
                 }
             } else {
                 for (int step = 0; step < max_new; ++step) {
-                    if (runner.is_stop(next_tok) || commands.cancelled()) break;
+                    if (runner.is_stop(next_tok)) { stop_reason = "eos"; break; }
+                    if (commands.cancelled()) { stop_reason = "cancel"; break; }
                     std::printf("T %d\n", next_tok);
                     std::fflush(stdout);
                     gen_toks.push_back(next_tok);
                     ++n_gen;
-                    if (n_gen >= max_new || runner.pos >= runner.max_seq - 1) break;
+                    if (n_gen >= max_new) { stop_reason = "length"; break; }
+                    if (runner.pos >= runner.max_seq - 1) { stop_reason = "ctx"; break; }
                     executed.push_back(next_tok);
                     const int32_t prev = next_tok;
                     next_tok = runner.step_token(prev);
@@ -1894,17 +2023,24 @@ int main(int argc, char** argv) {
                     if (g.penalties() || g.stochastic()) next_tok = runner.choose_next(g);
                     if ((n_gen & 31) == 0 && has_deathloop() > 0) {
                         std::fprintf(stderr, "[LOOP-GUARD] broke repetition cycle at n_gen=%d\n", n_gen);
+                        stop_reason = "loop";
                         break;
                     }
                 }
+            }
+            // Asynchronous faults of this generation's kernels (illegal address, launch failure); not earlier handled errors
+            if (cudaError_t err = cudaStreamSynchronize(runner.stream); err != cudaSuccess) {
+                std::fprintf(stderr, "[GLIMMER] CUDA error during generation: %s\n", cudaGetErrorString(err));
+                stop_reason = "error";
             }
 
             auto g1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(g1 - g0).count();
             if (executed.size() >= 64) runner.save_snapshot(runner.snap_postgen, executed);
-            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f)\n",
+            if (runner.copy_min > 0) std::fprintf(stderr, "[COPY] rounds %d of %d, kept %.2f per copy round\n", runner.copy_rounds, n_rounds, runner.copy_rounds ? (double)runner.copy_kept / runner.copy_rounds : 0.0);
+            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f) stop=%s\n",
                         n_gen, n_gen / (sec + 1e-9), n_rounds,
-                        n_rounds ? (double)sum_acc / n_rounds : 1.0);
+                        n_rounds ? (double)sum_acc / n_rounds : 1.0, stop_reason);
             std::fflush(stdout);
         }
     }
