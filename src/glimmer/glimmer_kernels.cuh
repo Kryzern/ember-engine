@@ -156,22 +156,30 @@ __device__ __forceinline__ void gl_mma_m16n8k16_f16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
+#ifdef __HIP_PLATFORM_AMD__
+    ember::rocm::mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void gl_mma_m16n8k32_s8(
     int (&c)[4], // accumulated in place
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
+#ifdef __HIP_PLATFORM_AMD__
+    ember::rocm::mma_m16n8k32_s8(c, a0, a1, a2, a3, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 // =============================================================================
@@ -460,7 +468,11 @@ void gl_exl3_batch_kernel(GlExl3Batch<NJ> b) {
     // output pointers through the tile loop: they are looked up again afterwards.
     auto locate = [&](int& split, int& tn) {
         int i = 0, blk;
+#ifdef __HIP_PLATFORM_AMD__
+        blk = blockIdx.x;
+#else
         asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(blk));
+#endif
         for (int n; i < b.n - 1 && blk >= (n = b.job[i].N / kMmaBlockN * b.job[i].split); ++i) blk -= n;
         const int nblk = b.job[i].N / kMmaBlockN;
         split = blk / nblk;
@@ -1342,7 +1354,11 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     __shared__ __align__(16) uint32_t ws[3 * 8 * kWidePP * 2 * 64];
     auto locate = [&](int& split, int& tn) {
         int i = 0, blk;
+#ifdef __HIP_PLATFORM_AMD__
+        blk = blockIdx.x;
+#else
         asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(blk)); // keep output pointers out of the tile loop's registers
+#endif
         blk /= TT;
         for (int n; i < b.n - 1 && blk >= (n = (b.job[i].N >> 7) * b.job[i].split); ++i) blk -= n;
         const int nblk = b.job[i].N >> 7;

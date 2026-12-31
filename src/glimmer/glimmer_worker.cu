@@ -1861,8 +1861,17 @@ int main(int argc, char** argv) {
     }
 
     ember::glimmer::GlimmerRunner runner;
-    if (!runner.init(model_dir, max_ctx)) {
-        std::fprintf(stderr, "[GLIMMER] Initialization failed!\n");
+    // Without this, a failed startup allocation ends the process without saying why
+    try {
+        if (!runner.init(model_dir, max_ctx)) {
+            std::fprintf(stderr, "[GLIMMER] Initialization failed!\n");
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[GLIMMER] Initialization threw: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "[GLIMMER] Initialization threw a non-standard exception\n");
         return 1;
     }
     std::printf("READY\n");
