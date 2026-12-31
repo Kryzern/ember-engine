@@ -1,7 +1,7 @@
 """Stand-in for glimmer_worker speaking its stdin/stdout protocol, for tests without a GPU.
 
 argv: <model_dir> <max_ctx>. Behaviour comes from the JSON file in $FAKE_WORKER_PLAN:
-  {"mode": "ok" | "die_before_ready" | "die_mid" | "cuda_error" | "ignore_quit" | "ignore_term",
+  {"mode": "ok" | "die_before_ready" | "die_mid" | "cuda_error" | "ignore_quit" | "ignore_term" | "malformed_t" | "malformed_done",
    "replies": [{"ids": [...], "stop": "eos"}, ...],   # one per GEN call; the last one repeats
    "delay": 0.0,                                      # seconds between tokens
    "old_done": false}                                 # true: DONE without stop= (workers before the Linux port)
@@ -65,6 +65,9 @@ def main():
         if parts[0] == "CLEAR_IMGS":
             print("IMG_CLEARED", flush=True)
             continue
+        if parts[0] == "IMG":
+            print("IMG_OK 7", flush=True)
+            continue
         if parts[0] not in ("GEN", "GENS", "GENX"):
             continue
         max_new = int(parts[1])
@@ -87,7 +90,10 @@ def main():
                 sys.stderr.write("[GLIMMER] CUDA error: an illegal memory access was encountered\n")
                 sys.stderr.flush()
                 os._exit(1)
-            print(f"T {t}", flush=True)
+            if mode == "malformed_t" and current == 1 and n == 0:
+                print("T notanint", flush=True)
+            else:
+                print(f"T {t}", flush=True)
             n += 1
             time.sleep(delay)
         if mode == "cuda_error":
@@ -98,7 +104,10 @@ def main():
         # Logged before DONE: once the bridge reads DONE, a test may read the log.
         log.write(f"#done {n} {stop}\n")
         log.flush()
-        print(f"DONE {n} 123.45 (rounds=3 avg_acc=4.00){suffix}", flush=True)
+        if mode == "malformed_done" and current == 1:
+            print(f"DONE {n} bad (rounds=3 avg_acc=4.00){suffix}", flush=True)
+        else:
+            print(f"DONE {n} 123.45 (rounds=3 avg_acc=4.00){suffix}", flush=True)
     return 0
 
 

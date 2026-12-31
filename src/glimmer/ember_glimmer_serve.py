@@ -690,27 +690,152 @@ class WorkerError(RuntimeError):
 _DONE_STOP_RE = re.compile(r"\bstop=(\w+)")
 
 
+def _parse_lazy_value(raw_lazy: str) -> bool:
+    if raw_lazy in ("1", "true", "yes", "on"):
+        return True
+    if raw_lazy in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"EMBER_LAZY_LOAD must be 1/0 (got {raw_lazy!r})")
+
+
+def _parse_idle_value(raw_idle: str) -> int:
+    try:
+        idle = int(raw_idle)
+    except ValueError:
+        raise ValueError(f"EMBER_IDLE_UNLOAD_SECONDS must be an integer (got {raw_idle!r})") from None
+    if idle < 0:
+        raise ValueError(f"EMBER_IDLE_UNLOAD_SECONDS must be >= 0 (got {idle})")
+    return idle
+
+
+def parse_lazy_config(env=None) -> tuple[bool, int]:
+    """(lazy_load, idle_unload_seconds) from EMBER_LAZY_LOAD / EMBER_IDLE_UNLOAD_SECONDS.
+
+    Defaults: lazy loading on, idle unload after 600 s. Idle timeout 0 disables unload
+    (independent of lazy loading). Invalid values raise ValueError so `main()` can fail
+    fast with a clear message instead of silently running with a surprise config.
+    """
+    env = os.environ if env is None else env
+    lazy = _parse_lazy_value(str(env.get("EMBER_LAZY_LOAD", "1")).strip().lower())
+    idle = _parse_idle_value(str(env.get("EMBER_IDLE_UNLOAD_SECONDS", "600")).strip())
+    return lazy, idle
+
+
 class GlimmerWorkerBridge:
-    def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
+    def __init__(self, worker_exe: str, model_dir: str, max_ctx: int,
+                 lazy_load: bool | None = None, idle_unload_seconds: int | None = None):
         self.lock = threading.Lock()
         self.req_lock = threading.Lock()
+        self._life_lock = threading.Lock()
+        # Separate lifecycle lock for close(): watchdog/main may hold req_lock+lock
+        # while calling close(), so close() must never take those locks itself.
+        self._close_cond = threading.Condition(threading.Lock())
+        self._closing = False
+        self._closing_proc = None
         self.args = (worker_exe, model_dir, max_ctx)
         self.max_ctx = max_ctx
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
         self.last_stop: str | None = None  # stop= of the last DONE (eos, length, ctx, loop, cancel); None if not reported
         self.exit_method: str | None = None
         self.proc = None
+        self.ready = False
         self._stderr_thread = None
-        self._launch()
+        self._last_close_rc: int | None = None
+        self._last_activity = time.monotonic()
+        self._inflight = 0
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        if lazy_load is None:
+            lazy_load = _parse_lazy_value(
+                str(os.environ.get("EMBER_LAZY_LOAD", "1")).strip().lower())
+        if idle_unload_seconds is None:
+            idle_unload_seconds = _parse_idle_value(
+                str(os.environ.get("EMBER_IDLE_UNLOAD_SECONDS", "600")).strip())
+        if idle_unload_seconds < 0:
+            raise ValueError(f"idle_unload_seconds must be >= 0 (got {idle_unload_seconds})")
+        self.lazy_load = bool(lazy_load)
+        self.idle_unload_seconds = int(idle_unload_seconds)
+        if self.lazy_load:
+            print("[GLIMMER-SERVE] Lazy loading enabled; worker not started", flush=True)
+        else:
+            self._launch()
+
+    # -- activity / in-flight tracking -------------------------------------------------
+    def _touch_activity(self):
+        with self._life_lock:
+            self._last_activity = time.monotonic()
+
+    def _begin_op(self):
+        with self._life_lock:
+            self._inflight += 1
+
+    def _end_op(self):
+        with self._life_lock:
+            self._inflight = max(0, self._inflight - 1)
+            self._last_activity = time.monotonic()
+
+    def start_watchdog(self):
+        """Start the idle-unload watchdog (no-op if unload is disabled or already running)."""
+        if self.idle_unload_seconds <= 0 or self._watchdog_thread is not None:
+            return
+        self._watchdog_stop.clear()
+        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name="glimmer-idle-watchdog")
+        self._watchdog_thread.start()
+
+    def stop_watchdog(self, timeout: float = 10.0):
+        if self._watchdog_thread is None:
+            return
+        self._watchdog_stop.set()
+        self._watchdog_thread.join(timeout)
+        if not self._watchdog_thread.is_alive():
+            self._watchdog_thread = None
+
+    def _watchdog_loop(self):
+        interval = min(5.0, max(0.1, self.idle_unload_seconds / 10.0))
+        while not self._watchdog_stop.wait(interval):
+            if not self._try_idle_unload():
+                continue
+
+    def _try_idle_unload(self) -> bool:
+        # Non-blocking acquires: if a request holds req_lock (whole _chat incl. Vision +
+        # generation) or an op holds self.lock (incl. streaming across yields), skip.
+        if not self.req_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self.lock.acquire(blocking=False):
+                return False
+            try:
+                with self._life_lock:
+                    if self.proc is None or not self.ready or self._inflight > 0:
+                        return False
+                    idle_for = time.monotonic() - self._last_activity
+                    if idle_for < self.idle_unload_seconds:
+                        return False
+                print(f"[GLIMMER-SERVE] Idle timeout reached ({idle_for:.0f}s >= "
+                      f"{self.idle_unload_seconds}s); unloading worker", flush=True)
+                self.close()
+                print("[GLIMMER-SERVE] Worker unloaded; VRAM should be released", flush=True)
+                return True
+            finally:
+                self.lock.release()
+        finally:
+            self.req_lock.release()
 
     def clear_images(self):
-        with self.lock:
-            self.ensure_alive()
-            self.proc.stdin.write("CLEAR_IMGS\n")
-            self.proc.stdin.flush()
-            for line in self.proc.stdout:
-                if line.strip() == "IMG_CLEARED":
-                    break
+        self._begin_op()
+        try:
+            with self.lock:
+                self.ensure_alive()
+                p = self.proc
+                if p is None:
+                    raise WorkerError("worker closed during startup")
+                p.stdin.write("CLEAR_IMGS\n")
+                p.stdin.flush()
+                for line in p.stdout:
+                    if line.strip() == "IMG_CLEARED":
+                        break
+        finally:
+            self._end_op()
 
     def encode_image_url(self, url: str) -> int:
         if _PILImage is None or _np is None:
@@ -741,18 +866,25 @@ class GlimmerWorkerBridge:
             tmp_path = os.path.join(tempfile.gettempdir(), f"glimmer_img_{uuid.uuid4().hex[:8]}.bin")
             arr.tofile(tmp_path)
             try:
-                with self.lock:
-                    self.ensure_alive()
-                    self.proc.stdin.write(f"IMG {nh} {nw} {tmp_path} {h_key}\n")
-                    self.proc.stdin.flush()
-                    for line in self.proc.stdout:
-                        s = line.strip()
-                        if s.startswith("IMG_OK "):
-                            n_tok = int(s.split()[1])
-                            print(f"[IMG] {img.width}x{img.height} -> {n_tok} tokens (hash={h_key})", flush=True)
-                            return n_tok
-                        if s == "IMG_ERR":
-                            raise ImageError("the worker could not encode the image")
+                self._begin_op()
+                try:
+                    with self.lock:
+                        self.ensure_alive()
+                        p = self.proc
+                        if p is None:
+                            raise WorkerError("worker closed during startup")
+                        p.stdin.write(f"IMG {nh} {nw} {tmp_path} {h_key}\n")
+                        p.stdin.flush()
+                        for line in p.stdout:
+                            s = line.strip()
+                            if s.startswith("IMG_OK "):
+                                n_tok = int(s.split()[1])
+                                print(f"[IMG] {img.width}x{img.height} -> {n_tok} tokens (hash={h_key})", flush=True)
+                                return n_tok
+                            if s == "IMG_ERR":
+                                raise ImageError("the worker could not encode the image")
+                finally:
+                    self._end_op()
             finally:
                 try:
                     os.remove(tmp_path)
@@ -766,10 +898,22 @@ class GlimmerWorkerBridge:
         raise ImageError("the worker stopped while encoding the image")
 
     def ensure_alive(self):
+        """Launch on first use (lazy / after idle unload) or respawn after a crash.
+
+        Callers must hold self.lock, which serialises launches so concurrent first
+        requests start exactly one worker. On failure ready stays False and the next
+        call retries (no unbounded retry loop here).
+        """
+        if self.proc is None:
+            print("[GLIMMER-SERVE] Request received; starting worker", flush=True)
+            self._launch()
+            return
         rc = self.proc.poll()
         if rc is not None:
             print(f"[GLIMMER-SERVE] worker died (rc={rc}); respawning", flush=True)
-            self._release_pipes()
+            p = self.proc
+            thread = self._stderr_thread
+            self._release_pipes(p, thread)
             self._launch()
 
     def _pump_stderr(self, pipe):
@@ -785,10 +929,13 @@ class GlimmerWorkerBridge:
     def _launch(self):
         worker_exe, model_dir, max_ctx = self.args
         self.ready = False
+        self._last_close_rc = None
+        self.exit_method = None
         self.stderr_tail.clear()
+        t_launch = time.monotonic()
         print(f"[GLIMMER-SERVE] Launching {worker_exe} ({model_dir}, ctx={max_ctx}) ...", flush=True)
         try:
-            self.proc = subprocess.Popen(
+            p = subprocess.Popen(
                 [worker_exe, model_dir, str(max_ctx)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -800,42 +947,65 @@ class GlimmerWorkerBridge:
             )
         except OSError as e:
             raise WorkerError(f"cannot start worker {worker_exe}: {e}") from e
-        self._stderr_thread = threading.Thread(target=self._pump_stderr, args=(self.proc.stderr,), daemon=True)
-        self._stderr_thread.start()
-        for line in self.proc.stdout:
+        self.proc = p
+        thread = threading.Thread(target=self._pump_stderr, args=(p.stderr,), daemon=True)
+        self._stderr_thread = thread
+        thread.start()
+        for line in p.stdout:
             line = line.strip()
             if line == "READY":
                 self.ready = True
-                print("[GLIMMER-SERVE] Muse-Glimmer-1.5-30B EXL3 worker READY!", flush=True)
+                self._touch_activity()
+                print(f"[GLIMMER-SERVE] Muse-Glimmer-1.5-30B EXL3 worker READY! "
+                      f"(loaded in {time.monotonic() - t_launch:.1f}s)", flush=True)
                 break
             elif line:
                 print(line, flush=True)
         if not self.ready:
-            rc = self._reap()
+            rc = self._reap(p, thread)
             raise WorkerError(f"{os.path.basename(worker_exe)} exited before READY", rc, list(self.stderr_tail))
 
-    def _reap(self, timeout: float = 5.0) -> int | None:
-        """Waits for an exiting worker (kills it after `timeout`), then releases its pipes."""
+    def _reap(self, p, thread=None, timeout: float = 5.0) -> int | None:
+        """Waits for an exiting worker (kills it after `timeout`), then releases its pipes.
+
+        Operates only on the captured `p`/`thread`: a concurrent close() or relaunch
+        must not cause this to close a different (newer) worker's pipes. Does not
+        clear self.proc (callers such as ensure_alive() respawn via poll()), but
+        does mark the bridge not-ready.
+        """
+        if p is None:
+            return None
         try:
-            rc = self.proc.wait(timeout)
+            rc = p.wait(timeout)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
-            rc = self.proc.wait()
-        self._release_pipes()
+            try:
+                p.kill()
+            except (OSError, ProcessLookupError, ValueError):
+                pass
+            rc = p.wait()
+        self.ready = False
+        self._release_pipes(p, thread)
         return rc
 
-    def _release_pipes(self):
-        p = self.proc
+    def _release_pipes(self, p, thread=None):
+        if p is None:
+            return
         for pipe in (p.stdin, p.stdout):
             try:
                 if pipe:
                     pipe.close()
             except (OSError, ValueError):
                 pass
-        if self._stderr_thread:
-            self._stderr_thread.join(5.0)  # ends at EOF, so the tail is complete
+        if thread is not None:
+            try:
+                thread.join(5.0)  # ends at EOF, so the tail is complete
+            except RuntimeError:
+                pass
         if p.stderr:
-            p.stderr.close()
+            try:
+                p.stderr.close()
+            except (OSError, ValueError):
+                pass
 
     def generate_stream(
         self,
@@ -851,99 +1021,193 @@ class GlimmerWorkerBridge:
         """Yields generated token ids. Raises WorkerError if the worker dies, rejects the request or reports a
         CUDA error; afterwards `self.last_stop` holds the stop reason of the DONE line."""
         n_prompt = len(prompt_ids)
-        with self.lock:
-            self.ensure_alive()
-            self.last_stop = None
-            cmd = (
-                f"GENX {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} "
-                f"{repetition_penalty:.4f} {presence_penalty:.4f} "
-                + " ".join(str(i) for i in prompt_ids)
-                + "\n"
-            )
-            try:
-                self.proc.stdin.write(cmd)
-                self.proc.stdin.flush()
-            except OSError as e:
-                raise WorkerError("worker stdin closed", self._reap(), list(self.stderr_tail)) from e
-            done_seen = False
-            t_start = t_last = time.time()
-            n_tok = n_last = 0
-            try:
-                for line in self.proc.stdout:
-                    line = line.strip()
-                    if line.startswith("T "):
-                        if client_gone is not None and client_gone():
-                            raise ConnectionAbortedError("client disconnected")
-                        n_tok += 1
-                        now = time.time()
-                        if now - t_last >= 5.0:
-                            print(
-                                f"[LIVE] {n_tok} tok | {(n_tok - n_last) / (now - t_last):.1f} tok/s now | "
-                                f"{n_tok / (now - t_start):.1f} tok/s avg",
-                                flush=True,
-                            )
-                            t_last, n_last = now, n_tok
-                        yield int(line[2:])
-                    elif line.startswith("DONE"):
-                        done_seen = True
-                        m = _DONE_STOP_RE.search(line)
-                        self.last_stop = m[1] if m else None
-                        parts = line.split()
-                        tps = float(parts[2]) if len(parts) >= 3 else 0.0
-                        extra = " ".join(parts[3:]).replace("(", "").replace(")", "")
-                        print(f"[GEN] {parts[1]} tokens @ {tps:.1f} tok/s (prompt={n_prompt}) {extra}", flush=True)
-                        break
-            finally:
-                if not done_seen:
-                    try:
-                        self.proc.stdin.write("CANCEL\n")
-                        self.proc.stdin.flush()
-                    except OSError:
-                        pass  # worker died; the drain below ends at once
-                    for line in self.proc.stdout:
-                        if line.strip().startswith("DONE"):
+        self._begin_op()
+        try:
+            with self.lock:
+                self.ensure_alive()
+                # Capture the process/thread now: a concurrent close() may set
+                # self.proc=None and release these pipes while we are streaming.
+                p = self.proc
+                stderr_thread = self._stderr_thread
+                if p is None:
+                    self.ensure_alive()
+                    p = self.proc
+                    stderr_thread = self._stderr_thread
+                if p is None:
+                    raise WorkerError("worker closed during startup")
+                self.last_stop = None
+                cmd = (
+                    f"GENX {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} "
+                    f"{repetition_penalty:.4f} {presence_penalty:.4f} "
+                    + " ".join(str(i) for i in prompt_ids)
+                    + "\n"
+                )
+                try:
+                    p.stdin.write(cmd)
+                    p.stdin.flush()
+                except (OSError, ValueError) as e:
+                    raise WorkerError("worker stdin closed", self._reap(p, stderr_thread),
+                                      list(self.stderr_tail)) from e
+                done_seen = False
+                t_start = t_last = time.time()
+                n_tok = n_last = 0
+                try:
+                    for line in p.stdout:
+                        line = line.strip()
+                        if line.startswith("T "):
+                            if client_gone is not None and client_gone():
+                                raise ConnectionAbortedError("client disconnected")
+                            n_tok += 1
+                            now = time.time()
+                            if now - t_last >= 5.0:
+                                print(
+                                    f"[LIVE] {n_tok} tok | {(n_tok - n_last) / (now - t_last):.1f} tok/s now | "
+                                    f"{n_tok / (now - t_start):.1f} tok/s avg",
+                                    flush=True,
+                                )
+                                t_last, n_last = now, n_tok
+                            yield int(line[2:])
+                        elif line.startswith("DONE"):
+                            done_seen = True
+                            m = _DONE_STOP_RE.search(line)
+                            self.last_stop = m[1] if m else None
+                            parts = line.split()
+                            tps = float(parts[2]) if len(parts) >= 3 else 0.0
+                            extra = " ".join(parts[3:]).replace("(", "").replace(")", "")
+                            print(f"[GEN] {parts[1]} tokens @ {tps:.1f} tok/s (prompt={n_prompt}) {extra}", flush=True)
                             break
-            # Only reached when the loop ended by itself: no DONE means the worker's stdout closed
-            if not done_seen:
-                raise WorkerError(f"worker exited during generation after {n_tok} tokens",
-                                  self._reap(), list(self.stderr_tail))
-            if self.last_stop == "invalid":
-                raise WorkerError(f"worker rejected the request (prompt={n_prompt} tokens, max_tokens={max_tokens}, "
-                                  f"max_ctx={self.max_ctx})")
-            if self.last_stop == "error":
-                # the CUDA context is unusable after a device fault: restart the worker on the next request
-                self.proc.kill()
-                raise WorkerError("CUDA error during generation; worker restarted on the next request",
-                                  self._reap(), list(self.stderr_tail))
+                except (ConnectionAbortedError, ConnectionResetError):
+                    # Client disconnect (raised by client_gone() above): must
+                    # propagate after the finally drain, not be mistaken for
+                    # a closed pipe. These are OSError subclasses.
+                    raise
+                except OSError:
+                    # Concurrent close() released the captured pipes; the
+                    # finally below and the error path use only `p`.
+                    # ValueError from parsing a malformed T/DONE line is
+                    # deliberately not caught here: it must propagate
+                    # (after the finally drain) instead of being mistaken
+                    # for a dead worker and triggering _reap() on a
+                    # healthy worker.
+                    pass
+                finally:
+                    if not done_seen:
+                        try:
+                            p.stdin.write("CANCEL\n")
+                            p.stdin.flush()
+                        except (OSError, ValueError):
+                            pass  # worker died / pipes released; the drain below ends at once
+                        try:
+                            for line in p.stdout:
+                                if line.strip().startswith("DONE"):
+                                    break
+                        except (OSError, ValueError):
+                            pass
+                # Only reached when the loop ended by itself: no DONE means the worker's stdout closed
+                if not done_seen:
+                    raise WorkerError(f"worker exited during generation after {n_tok} tokens",
+                                      self._reap(p, stderr_thread), list(self.stderr_tail))
+                if self.last_stop == "invalid":
+                    raise WorkerError(f"worker rejected the request (prompt={n_prompt} tokens, max_tokens={max_tokens}, "
+                                      f"max_ctx={self.max_ctx})")
+                if self.last_stop == "error":
+                    # the CUDA context is unusable after a device fault: restart the worker on the next request
+                    if p.poll() is None:
+                        try:
+                            p.kill()
+                        except (OSError, ProcessLookupError, ValueError):
+                            pass
+                    raise WorkerError("CUDA error during generation; worker restarted on the next request",
+                                      self._reap(p, stderr_thread), list(self.stderr_tail))
+
+        finally:
+            self._end_op()
 
     def close(self, timeout: float = 30.0) -> int | None:
         """CANCEL + QUIT, then terminate, then kill, each followed by wait(): leaves no orphan or zombie.
-        Records the step that worked in `self.exit_method` and returns the exit code."""
-        p = self.proc
-        if p is None:
-            return None
-        if p.poll() is not None:
-            self.exit_method = self.exit_method or "already_exited"
-        else:
-            self.exit_method = "quit"
-            try:
-                p.stdin.write("CANCEL\nQUIT\n")  # CANCEL ends a running generation; it does nothing otherwise
-                p.stdin.flush()
-            except (OSError, ValueError):
-                pass
-            try:
-                p.wait(timeout)
-            except subprocess.TimeoutExpired:
-                self.exit_method = "terminate"
-                p.terminate()
+        Records the step that worked in `self.exit_method` and returns the exit code.
+        Leaves the bridge unloaded (proc=None, ready=False) so the next request relaunches
+        via ensure_alive(); a repeat call is a no-op returning the last exit code (None
+        if the worker was never started).
+
+        Single-flight: concurrent callers wait on `_close_cond` (a dedicated lock,
+        never self.lock/req_lock, so a watchdog holding those locks cannot deadlock)
+        and then return the first caller's rc without running the shutdown sequence
+        again -- in particular without touching a worker relaunched in the meantime.
+        If the first close raises, waiters loop back and retry it instead of
+        returning a stale rc.
+        """
+        with self._close_cond:
+            while True:
+                if self._closing:
+                    waited_for = self._closing_proc
+                    self._close_cond.wait()
+                    if not self._closing:
+                        # The closer finished. If it cleared proc (success)
+                        # or a relaunched worker replaced it, return its
+                        # rc; only if the same proc is still present did
+                        # the close fail, so fall through and retry it.
+                        if self.proc is None or self.proc is not waited_for:
+                            return self._last_close_rc
+                        break
+                    continue
+                if self.proc is None:
+                    return self._last_close_rc
+                break
+            self._closing = True
+            self._closing_proc = self.proc
+            p = self.proc
+            stderr_thread = self._stderr_thread
+        success = False
+        try:
+            if p.poll() is not None:
+                self.exit_method = self.exit_method or "already_exited"
+            else:
+                self.exit_method = "quit"
                 try:
-                    p.wait(min(timeout, 10.0))
+                    p.stdin.write("CANCEL\nQUIT\n")  # CANCEL ends a running generation; it does nothing otherwise
+                    p.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    p.wait(timeout)
                 except subprocess.TimeoutExpired:
-                    self.exit_method = "kill"
-                    p.kill()
-                    p.wait()
-        self._release_pipes()
-        self.ready = False
+                    self.exit_method = "terminate"
+                    try:
+                        p.terminate()
+                    except (OSError, ProcessLookupError, ValueError):
+                        pass
+                    try:
+                        p.wait(min(timeout, 10.0))
+                    except subprocess.TimeoutExpired:
+                        self.exit_method = "kill"
+                        try:
+                            p.kill()
+                        except (OSError, ProcessLookupError, ValueError):
+                            pass
+                        p.wait()
+            self._release_pipes(p, stderr_thread)
+            success = True
+        finally:
+            with self._close_cond:
+                # Only a successful close records/clears state, and only
+                # if this worker is still current: a relaunched worker
+                # (self.proc is a different object) must keep its
+                # ready/_stderr_thread/_last_close_rc untouched. Setting
+                # _last_close_rc here, before notify_all(), ensures
+                # waiters see the closing rc. On failure _last_close_rc
+                # is left untouched, so a waiter retries instead of
+                # returning a stale rc (see above).
+                if success:
+                    if self.proc is p:
+                        self.proc = None
+                        self.ready = False
+                        self._last_close_rc = p.returncode
+                    if self._stderr_thread is stderr_thread:
+                        self._stderr_thread = None
+                self._closing = False
+                self._closing_proc = None
+                self._close_cond.notify_all()
         return p.returncode
 
 
@@ -1361,12 +1625,19 @@ def main():
         sys.exit(2)
     if _PILImage is None or _np is None:
         print("[GLIMMER-SERVE] Image input is off: pip install pillow numpy", flush=True)
+    try:
+        lazy_load, idle_unload_seconds = parse_lazy_config()
+    except ValueError as e:
+        print(f"[GLIMMER-SERVE] invalid configuration: {e}", file=sys.stderr, flush=True)
+        sys.exit(2)
     tok = GlimmerBpeTokenizer(os.path.join(args.model, "tokenizer.json"))
     try:
-        worker = GlimmerWorkerBridge(args.worker, args.model, args.max_context)
+        worker = GlimmerWorkerBridge(args.worker, args.model, args.max_context,
+                                     lazy_load=lazy_load, idle_unload_seconds=idle_unload_seconds)
     except WorkerError as e:
         print(f"[GLIMMER-SERVE] {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    worker.start_watchdog()
 
     def _on_sigterm(*_):
         raise KeyboardInterrupt
@@ -1381,9 +1652,23 @@ def main():
         pass
     finally:
         if srv is not None:
+            # Drain in-flight handlers first: shutdown() waits for serve_forever()
+            # to exit (it has, via KeyboardInterrupt/SIGTERM), then server_close()
+            # releases the socket. Calling shutdown() after serve_forever() raised
+            # returns promptly because serve_forever's own finally set its flag.
+            srv.shutdown()
             srv.server_close()
-        rc = worker.close()
-        print(f"[GLIMMER-SERVE] worker stopped ({worker.exit_method}, rc={rc})", flush=True)
+        worker.stop_watchdog()
+        # Handlers run under req_lock for their whole request; take it (blocking,
+        # but handlers are finite) so close() cannot race a request that is
+        # mid-generation. If the watchdog is already closing, close() is
+        # single-flight and returns its rc instead of running a second shutdown.
+        with worker.req_lock:
+            rc = worker.close()
+        if rc is not None:
+            print(f"[GLIMMER-SERVE] worker stopped ({worker.exit_method}, rc={rc})", flush=True)
+        else:
+            print("[GLIMMER-SERVE] worker was not loaded; nothing to stop", flush=True)
 
 
 if __name__ == "__main__":
