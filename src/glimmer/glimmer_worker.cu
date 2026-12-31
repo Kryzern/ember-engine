@@ -179,6 +179,14 @@ struct GlimmerRunner {
     float   *d_xs_wide  = nullptr; // [kXsRows, kWideM] INT8 scale tables
     float   *d_taps_m   = nullptr; // [kMaxVer, 5 * kH] taps (verify) or [kWideM, kH] accumulated fc output (wide prefill)
 
+    // Optional runtime directional ablation (EMBER_ABL=<file.bin|live>)
+    float     *d_abl_dirs  = nullptr; // [abl_dir_cap, kH]
+    GlAblSlot *d_abl_cfg   = nullptr; // [kAblSlots]
+    int       *d_abl_votes = nullptr; // [1 + kWideM]: [0]=turn latched flag, [1+m]=per-token vote count
+    int        abl_dir_cap = 0;
+    bool       use_abl     = false;
+    float     *d_probe_h   = nullptr; // lazy [kAblSlots, kH] for PROBE_ACT
+
     int sm_count = 70;
 
     // Left free by the KV cache: 180 MiB headroom for WDDM + 40 MiB for CUDA graphs (keeps ~0.18 GiB free, unlocks dev_ctx=65K @ 128K!)
@@ -560,6 +568,22 @@ struct GlimmerRunner {
             if (want == 1 || want == 2 || want == 3) build_draft_lmq(df_lmq, lm_head, kH, lm_head_n, want, stream);
         }
 
+        // Optional runtime directional ablation (EMBER_ABL=<path.bin|live>)
+        if (const char* ab = std::getenv("EMBER_ABL")) {
+            if (ab[0] != '\0' && std::strcmp(ab, "0") != 0) {
+                if (std::strcmp(ab, "live") == 0) {
+                    abl_dir_cap = kAblSlots * kAblMaxRank; // 420 dirs = ~11.18 MiB for live sweeping
+                    if (dev_alloc(d_abl_dirs, (size_t)abl_dir_cap * kH) && dev_alloc(d_abl_cfg, kAblSlots) && dev_alloc(d_abl_votes, 1 + kWideM)) {
+                        use_abl = true;
+                        std::fprintf(stderr, "[GLIMMER-ABL] Live runtime ablation arena ready (cap=%d dirs, %.2f MiB)\n",
+                                     abl_dir_cap, ((size_t)abl_dir_cap * kH * sizeof(float)) / 1048576.0);
+                    }
+                } else {
+                    if (!load_ablation_file(ab, true)) return false;
+                }
+            }
+        }
+
         // The KV cache comes last and takes what is left
         if (!kv.init(max_seq, kVramReserve)) {
             std::fprintf(stderr, "[GLIMMER] KV allocation failed\n");
@@ -592,11 +616,61 @@ struct GlimmerRunner {
 
     template <int M> half* xrot_slot(int i) const { return d_xrot_h + (size_t)i * M * kH; }
 
+    // Load EABL v1 runtime ablation file. When `initial` is true, allocates exact GPU capacity (or at least kAblSlots);
+    // when false (ABL_LOAD command), updates device buffers in-place without recapturing CUDA graphs.
+    bool load_ablation_file(const std::string& path, bool initial) {
+        if (path == "-" || path == "off" || path == "0") {
+            if (use_abl && d_abl_cfg) {
+                cudaMemsetAsync(d_abl_cfg, 0, kAblSlots * sizeof(GlAblSlot), stream);
+                cudaStreamSynchronize(stream);
+            }
+            return true;
+        }
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            std::fprintf(stderr, "[GLIMMER-ABL] Cannot open %s\n", path.c_str());
+            return false;
+        }
+        uint32_t hdr[8] = {};
+        if (!f.read(reinterpret_cast<char*>(hdr), sizeof(hdr)) || std::memcmp(hdr, "EABL", 4) != 0) {
+            std::fprintf(stderr, "[GLIMMER-ABL] Bad magic in %s\n", path.c_str());
+            return false;
+        }
+        const uint32_t ver = hdr[1], nslots = hdr[2], ndirs = hdr[3], hid = hdr[4];
+        if (ver != 1 || nslots != (uint32_t)kAblSlots || hid != (uint32_t)kH) {
+            std::fprintf(stderr, "[GLIMMER-ABL] Incompatible header (ver=%u slots=%u hid=%u)\n", ver, nslots, hid);
+            return false;
+        }
+        std::vector<GlAblSlot> slots(kAblSlots);
+        if (!f.read(reinterpret_cast<char*>(slots.data()), (std::streamsize)(kAblSlots * sizeof(GlAblSlot)))) return false;
+        std::vector<float> dirs((size_t)ndirs * kH);
+        if (ndirs > 0 && !f.read(reinterpret_cast<char*>(dirs.data()), (std::streamsize)(dirs.size() * sizeof(float)))) return false;
+
+        if (initial) {
+            abl_dir_cap = std::max<int>((int)ndirs, 1);
+            if (!dev_alloc(d_abl_dirs, (size_t)abl_dir_cap * kH) || !dev_alloc(d_abl_cfg, kAblSlots) || !dev_alloc(d_abl_votes, 1 + kWideM)) return false;
+            use_abl = true;
+        } else {
+            if (!use_abl || (int)ndirs > abl_dir_cap) {
+                std::fprintf(stderr, "[GLIMMER-ABL] Live reload requires EMBER_ABL=live (ndirs=%u cap=%d)\n", ndirs, abl_dir_cap);
+                return false;
+            }
+        }
+        if (ndirs > 0) cudaMemcpyAsync(d_abl_dirs, dirs.data(), dirs.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_abl_cfg, slots.data(), kAblSlots * sizeof(GlAblSlot), cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+        int active = 0;
+        for (const auto& s : slots) if (s.rank > 0) ++active;
+        std::fprintf(stderr, "[GLIMMER-ABL] Loaded %s: %u dirs (%.2f MiB), %d/%d active slots\n",
+                     path.c_str(), ndirs, (dirs.size() * sizeof(float)) / 1048576.0, active, kAblSlots);
+        return true;
+    }
+
     // Residual update from `sub`'s partials (nullptr right after embedding), optional DFlash2 tap, then pre-norm +
     // input rotation for the listed projections.
     template <int M, int N_ROT>
     void step_residual(const Exl3Linear* sub, const uint16_t* post_w, int tap_slot,
-                       const uint16_t* pre_w, bool centered, const Exl3Linear* const (&next)[N_ROT]) {
+                       const uint16_t* pre_w, bool centered, const Exl3Linear* const (&next)[N_ROT], int abl_slot = 0) {
         GlResidualStep a;
         a.h        = d_h_m;
         a.rows     = M;
@@ -604,6 +678,7 @@ struct GlimmerRunner {
         a.tap_slot = tap_slot;
         a.pre_w    = pre_w;
         a.pre_bias = centered ? 1.0f : 0.0f;
+        if (use_abl) { a.abl_dir = d_abl_dirs; a.abl_cfg = d_abl_cfg; a.abl_votes = d_abl_votes; a.abl_slot = abl_slot; }
         for (int i = 0; i < N_ROT; ++i) { a.suh[i] = next[i]->suh; a.rot[i] = xrot_slot<M>(i); }
         if (sub) {
             a.part = d_part; a.svh = sub->svh; a.post_w = post_w; a.split = split_sub();
@@ -736,7 +811,7 @@ struct GlimmerRunner {
         for (int l = 0; l < kLayers; ++l) {
             const LayerPtrs& ly = L[l];
             step_residual<M, 4>(prev, prev_norm, DO_TAPS ? tap_slot_of(l) : -1, ly.in_norm, true,
-                                {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
+                                {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l);
             step_qkvg<M>(ly);
             wait_stage(ly);
             step_prep<M>(ly);
@@ -744,7 +819,7 @@ struct GlimmerRunner {
             if (ly.is_full) stage_layer(ly.full_i + 1);
             step_gate_rot<M>(ly);
             step_sub<M>(ly.o, kQDim);
-            step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up});
+            step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1);
             step_gate_up<M>(ly);
             step_swiglu<M>(ly);
             step_sub<M>(ly.mlp_down, kI);
@@ -752,7 +827,7 @@ struct GlimmerRunner {
             prev_norm = ly.post_ffn;
         }
         // Final norm: standard RMSNorm (w, NO +1!), eps=1e-5 -> lm_head -> output_multiplier + tanh softcap -> argmax
-        step_residual<M, 1>(prev, prev_norm, -1, final_norm, false, {&lm_head});
+        step_residual<M, 1>(prev, prev_norm, -1, final_norm, false, {&lm_head}, 2 * kLayers);
         launch_gl_exl3_mma<M, false, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
         gl_argmax_stage1_kernel<<<dim3(kSampleTiles, M), 256, 0, stream>>>(d_logits_m, lm_head_n, d_am_v, d_am_i);
         gl_argmax_stage2_kernel<<<M, 256, 0, stream>>>(d_am_v, d_am_i, d_pred_id);
@@ -774,9 +849,10 @@ struct GlimmerRunner {
     float*  wide_xs(int i) const { return d_xs_wide + (size_t)i * kXs13 * kWideM; }
 
     template <int N_ROT>
-    void wide_residual(const Exl3Linear* sub, int split, const uint16_t* post_w, const uint16_t* pre_w, const Exl3Linear* const (&next)[N_ROT]) {
+    void wide_residual(const Exl3Linear* sub, int split, const uint16_t* post_w, const uint16_t* pre_w, const Exl3Linear* const (&next)[N_ROT], int abl_slot = 0) {
         GlResidualStep a;
         a.h = d_h_m; a.rows = kWideM; a.pre_w = pre_w; a.valid_rows = d_valid;
+        if (use_abl) { a.abl_dir = d_abl_dirs; a.abl_cfg = d_abl_cfg; a.abl_votes = d_abl_votes; a.abl_slot = abl_slot; }
         for (int i = 0; i < N_ROT; ++i) {
             a.suh[i] = next[i]->suh;
             a.xq[i]  = (N_ROT == 4) ? wide_x4(i) : d_xq_wide + (size_t)i * kWideM * kH;
@@ -850,7 +926,7 @@ struct GlimmerRunner {
         const uint16_t* prev_norm = nullptr;
         for (int l = 0; l < kLayers; ++l) {
             const LayerPtrs& ly = L[l];
-            wide_residual<4>(prev, kWideSplitDown, prev_norm, ly.in_norm, {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
+            wide_residual<4>(prev, kWideSplitDown, prev_norm, ly.in_norm, {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l);
             if constexpr (DO_TAPS) {
                 const int slot = tap_slot_of(l);
                 if (slot >= 0) df.record_tap_wide(stream, d_h_m, slot, d_xq_wide, wide_xs(4), d_taps_m, d_valid);
@@ -863,7 +939,7 @@ struct GlimmerRunner {
             if (ly.is_full) stage_layer(ly.full_i + 1);
             wide_gate_rot(ly);
             wide_o(ly);
-            wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
+            wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1);
             wide_gate_up(ly);
             wide_swiglu(ly);
             wide_down(ly);
@@ -1001,6 +1077,7 @@ struct GlimmerRunner {
     void reset() {
         pos = 0;
         round_queued = false;
+        if (d_abl_votes) cudaMemsetAsync(d_abl_votes, 0, sizeof(int), stream);
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
         set_linear_tree();
         kv.clear(stream);
@@ -1080,6 +1157,51 @@ struct GlimmerRunner {
     int32_t step_token(int32_t tok) {
         cudaMemcpyAsync(d_toks, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         launch_pass(ex_step1, pos, 1);
+        cudaMemcpyAsync(h_pred_id, d_pred_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        ++pos;
+        return h_pred_id[0];
+    }
+
+    // Eager M=1 forward step that captures the exact residual stream h[slot] at all kAblSlots (0..104).
+    int32_t probe_step_token(int32_t tok, std::vector<float>& h_slots) {
+        if (!d_probe_h && !dev_alloc(d_probe_h, (size_t)kAblSlots * kH)) return -1;
+        h_slots.resize((size_t)kAblSlots * kH);
+        range = (pos + 1 > kv.dev_ctx) ? kCold : (pos >= kTcMinPos ? kFar : kNear);
+        cudaMemcpyAsync(d_toks, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        set_linear_tree();
+        const uint16_t* embd_dev = static_cast<const uint16_t*>(model.d_embd_mapped);
+        gl_embed_norm_kernel<<<1, 256, 0, stream>>>(embd_dev, d_toks, d_h_m, nullptr, d_img_ptr);
+        stage_layer(0);
+
+        const Exl3Linear* prev = nullptr;
+        const uint16_t* prev_norm = nullptr;
+        for (int l = 0; l < kLayers; ++l) {
+            const LayerPtrs& ly = L[l];
+            step_residual<1, 4>(prev, prev_norm, -1, ly.in_norm, true, {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l);
+            cudaMemcpyAsync(d_probe_h + (size_t)(2 * l) * kH, d_h_m, kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            step_qkvg<1>(ly);
+            wait_stage(ly);
+            step_prep<1>(ly);
+            step_attn<1>(ly);
+            if (ly.is_full) stage_layer(ly.full_i + 1);
+            step_gate_rot<1>(ly);
+            step_sub<1>(ly.o, kQDim);
+            step_residual<1, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1);
+            cudaMemcpyAsync(d_probe_h + (size_t)(2 * l + 1) * kH, d_h_m, kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            step_gate_up<1>(ly);
+            step_swiglu<1>(ly);
+            step_sub<1>(ly.mlp_down, kI);
+            prev = &ly.mlp_down;
+            prev_norm = ly.post_ffn;
+        }
+        step_residual<1, 1>(prev, prev_norm, -1, final_norm, false, {&lm_head}, 2 * kLayers);
+        cudaMemcpyAsync(d_probe_h + (size_t)(2 * kLayers) * kH, d_h_m, kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        launch_gl_exl3_mma<1, false, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
+        gl_argmax_stage1_kernel<<<dim3(kSampleTiles, 1), 256, 0, stream>>>(d_logits_m, lm_head_n, d_am_v, d_am_i);
+        gl_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_am_v, d_am_i, d_pred_id);
+        gl_add_pos_const_kernel<<<1, 1, 0, stream>>>(d_pos, 1);
+        cudaMemcpyAsync(h_slots.data(), d_probe_h, (size_t)kAblSlots * kH * sizeof(float), cudaMemcpyDeviceToHost, stream);
         cudaMemcpyAsync(h_pred_id, d_pred_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
         ++pos;
@@ -1779,6 +1901,45 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        // ABL_LOAD <path|off>: update runtime directional ablation buffers in-place without reloading model
+        if (cmd == "ABL_LOAD") {
+            std::string path;
+            iss >> path;
+            bool ok = runner.load_ablation_file(path, false);
+            runner.snap_prefill = {};
+            runner.snap_postgen = {};
+            std::printf("%s\n", ok ? "ABL_OK" : "ABL_ERR");
+            std::fflush(stdout);
+            continue;
+        }
+
+        // PROBE_ACT <out_bin> <tok0> <tok1> ... : dump residual stream [kAblSlots, kH] float32 at final token
+        if (cmd == "PROBE_ACT") {
+            std::string outp;
+            iss >> outp;
+            std::vector<int32_t> seq;
+            int32_t tid;
+            while (iss >> tid) seq.push_back(tid);
+            if (seq.empty()) { std::printf("PROBE_ERR\n"); std::fflush(stdout); continue; }
+            runner.snap_prefill = {};
+            runner.snap_postgen = {};
+            runner.reset();
+            for (size_t p = 0; p + 1 < seq.size(); ++p) runner.step_token(seq[p]);
+            std::vector<float> h_slots;
+            int32_t pred = runner.probe_step_token(seq.back(), h_slots);
+            FILE* fp = std::fopen(outp.c_str(), "ab");
+            if (fp && pred >= 0) {
+                std::fwrite(h_slots.data(), sizeof(float), h_slots.size(), fp);
+                std::fclose(fp);
+                std::printf("PROBED %d\n", pred);
+            } else {
+                if (fp) std::fclose(fp);
+                std::printf("PROBE_ERR\n");
+            }
+            std::fflush(stdout);
+            continue;
+        }
+
         if (cmd == "SCORE") {
             // SCORE <score_from> <out_path|-> <ref_path|-> ids...
             // Exact binary-compatible format with Qwen4 kl_eval.py & sensitivity_macro.py!
@@ -1925,6 +2086,7 @@ int main(int argc, char** argv) {
             size_t img_cursor = 0;
             size_t pi = runner.try_restore_prefix(prompt, img_cursor);
             if (pi == 0) runner.reset();
+            else if (runner.d_abl_votes) cudaMemsetAsync(runner.d_abl_votes, 0, sizeof(int), runner.stream);
 
             int32_t next_tok = runner.prefill_prompt_exact(prompt, pi, img_cursor);
 
@@ -1941,8 +2103,8 @@ int main(int argc, char** argv) {
             auto has_deathloop = [&]() -> int {
                 int n = (int)gen_toks.size();
                 if (n < 40) return 0;
-                for (int L = 8; L <= 128; ++L) {
-                    const int reps = std::max(5, (192 + L - 1) / L);
+                for (int L = 8; L <= 512; ++L) {
+                    const int reps = (L > 128) ? 3 : std::max(5, (192 + L - 1) / L);
                     if (L * reps > n) continue;
                     bool match = true;
                     const int base_off = n - L;

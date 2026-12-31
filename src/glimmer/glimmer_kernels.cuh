@@ -643,22 +643,43 @@ __device__ __forceinline__ void gl_put_split_q8(
 //   taps[m, tap_slot] = h                                             (optional)
 //   rot[i] = H_128(RMSNorm(h, pre_w, 1e-5) * suh[i]), i < N_ROT
 // Grid: M, 416 threads (13 warps x 4 Hadamard groups = 52 * 128 = 6656 exact).
+// Optional runtime directional ablation slot (105 slots: 2*l post-prev-MLP, 2*l+1 post-attn, 104 post-final-MLP).
+// Active only when EMBER_ABL is set; abl_dir == nullptr keeps zero overhead on the default path.
+static constexpr int kAblSlots   = 2 * kLayers + 1; // 105
+static constexpr int kAblMaxRank = 4;
+
+struct alignas(16) GlAblSlot {
+    int32_t dir_off;             // starting direction index into abl_dir [num_dirs, kH]
+    int32_t rank;                // 0..kAblMaxRank (0 = disabled at this slot)
+    int32_t mode;                // 0=two-sided (al*dot), 1=ReLU clamp (dot>th ? al*(dot-th) : 0),
+                                 // 2=gated full (dot>th ? al*dot : 0), 3=softplus (al*softplus(dot-th)),
+                                 // 4=gated shift (dot>th ? al : 0)
+    int32_t norm_preserve;       // 0=plain, 1=preserve ||h|| after projection
+    float   alpha[kAblMaxRank];
+    float   thresh[kAblMaxRank];
+};
+static_assert(sizeof(GlAblSlot) == 48, "GlAblSlot must be 48 bytes");
+
 struct GlResidualStep {
-    const float*    part      = nullptr; // [split, rows, kH]
-    const half*     svh       = nullptr;
-    const uint16_t* post_w    = nullptr;
-    int             split     = 1;
-    int             rows      = 1;
-    float*          h         = nullptr; // [rows, kH]
-    float*          taps      = nullptr; // [rows, 5, kH]
-    int             tap_slot  = 0;
-    const uint16_t* pre_w     = nullptr;
-    float           pre_bias  = 1.0f;    // 1 = centered (1 + w), 0 = standard (w)
-    const half*     suh[4]    = {};
-    half*           rot[4]    = {};
-    int8_t*         xq[4]     = {};      // Q8: [kWideM, kH] and its scale table, instead of rot
-    float*          xs[4]     = {};
-    const int*      valid_rows = nullptr;
+    const float*     part       = nullptr; // [split, rows, kH]
+    const half*      svh        = nullptr;
+    const uint16_t*  post_w     = nullptr;
+    int              split      = 1;
+    int              rows       = 1;
+    float*           h          = nullptr; // [rows, kH]
+    float*           taps       = nullptr; // [rows, 5, kH]
+    int              tap_slot   = 0;
+    const uint16_t*  pre_w      = nullptr;
+    float            pre_bias   = 1.0f;    // 1 = centered (1 + w), 0 = standard (w)
+    const half*      suh[4]     = {};
+    half*            rot[4]     = {};
+    int8_t*          xq[4]      = {};      // Q8: [kWideM, kH] and its scale table, instead of rot
+    float*           xs[4]      = {};
+    const int*       valid_rows = nullptr;
+    const float*     abl_dir    = nullptr; // [num_dirs, kH] unit refusal directions (nullptr = off)
+    const GlAblSlot* abl_cfg    = nullptr; // [kAblSlots]
+    int*             abl_votes  = nullptr; // [1 + kWideM]: [0]=turn latched flag, [1+m]=per-token simultaneous vote count
+    int              abl_slot   = 0;
 };
 
 constexpr int kResThreads = 416;
@@ -688,6 +709,10 @@ void gl_residual_step_kernel(GlResidualStep a) {
         pre[g] = gl_load_bf4(a.pre_w + col(g));
     }
 
+    if constexpr (!HAS_SUB) {
+        // Start of layer 0: reset per-token simultaneous vote counter for row m (long-context safe!).
+        if (a.abl_votes && warp == 0 && lane == 0) a.abl_votes[1 + m] = 0;
+    }
     if constexpr (HAS_SUB) {
         float v[4][4], s = 0.0f;
         #pragma unroll
@@ -703,8 +728,128 @@ void gl_residual_step_kernel(GlResidualStep a) {
             h[g].y += v[g][1] * inv * (1.0f + w.y);
             h[g].z += v[g][2] * inv * (1.0f + w.z);
             h[g].w += v[g][3] * inv * (1.0f + w.w);
-            *reinterpret_cast<float4*>(hr + col(g)) = h[g];
         }
+        if (a.abl_dir) {
+            const GlAblSlot cfg = a.abl_cfg[a.abl_slot];
+            if (cfg.rank > 0) {
+                float s0 = 0.0f;
+                if (cfg.norm_preserve) {
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g)
+                        s0 += h[g].x * h[g].x + h[g].y * h[g].y + h[g].z * h[g].z + h[g].w * h[g].w;
+                    s0 = gl_wsum(s0);
+                    if (lane == 0) sq[0][warp] = s0;
+                    __syncthreads();
+                    s0 = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 13; ++w) s0 += sq[0][w];
+                    __syncthreads();
+                }
+                bool changed = false;
+                for (int k = 0; k < cfg.rank; ++k) {
+                    const float al = cfg.alpha[k];
+                    if (al == 0.0f) continue;
+                    const float* rd = a.abl_dir + (size_t)(cfg.dir_off + k) * kH;
+                    float4 r[4];
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        r[g] = *reinterpret_cast<const float4*>(rd + col(g));
+                        dot += h[g].x * r[g].x + h[g].y * r[g].y + h[g].z * r[g].z + h[g].w * r[g].w;
+                    }
+                    dot = gl_wsum(dot);
+                    if (lane == 0) sq[1][warp] = dot;
+                    __syncthreads();
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 13; ++w) tot += sq[1][w];
+                    __syncthreads();
+                    const float th = cfg.thresh[k];
+                    float coeff = 0.0f;
+                    if (cfg.mode == 0) {
+                        coeff = al * tot;
+                    } else if (cfg.mode == 1) {
+                        if (tot > th) coeff = al * (tot - th);
+                    } else if (cfg.mode == 2) {
+                        if (tot > th) coeff = al * tot;
+                    } else if (cfg.mode == 3) {
+                        const float d = tot - th;
+                        const float sp = (d > 12.0f) ? d : ((d < -12.0f) ? 0.0f : log1pf(expf(d)));
+                        coeff = al * sp;
+                    } else if (cfg.mode == 4) {
+                        if (tot > th) coeff = al;
+                    } else if (cfg.mode == 5) {
+                        // Continuous ramp from 0 at th_lo=thresh[k] to full al*tot at th_hi=thresh[k+2] (for rank<=2)
+                        const float th_hi = (k < 2 && cfg.thresh[k + 2] > th) ? cfg.thresh[k + 2] : (th * 1.6f);
+                        if (tot > th) {
+                            const float t = fminf(1.0f, (tot - th) / fmaxf(th_hi - th, 1e-4f));
+                            coeff = al * tot * t;
+                        }
+                    } else if (cfg.mode == 6 || cfg.mode == 7) {
+                        // Per-token simultaneous consensus latch (immune to long-context drift up to 262K!):
+                        //   - If cfg.rank == 2: k=0 is detector-only (e.g. Fisher-LDA SNR=12.06), k=1 is ablation dir (biproj).
+                        //   - If cfg.rank == 1: k=0 is both detector and ablation dir.
+                        //   - Reset abl_votes[1+m] at layer 0; if a single token hits tot > th across >= min_v layers,
+                        //     latches abl_votes[0] = 1 for the turn!
+                        const int min_v = (cfg.thresh[2] > 0.5f) ? (int)cfg.thresh[2] : 8;
+                        const bool is_det = (k == 0);
+                        const bool is_abl = (cfg.rank == 1) || (k == 1);
+                        if (lane == 0 && warp == 0) {
+                            int lat = a.abl_votes ? a.abl_votes[0] : 0;
+                            if (is_det && tot > th && a.abl_votes) {
+                                int v = a.abl_votes[1 + m] + 1;
+                                a.abl_votes[1 + m] = v;
+                                // Only increment once per distinct token; require >=2 tokens hitting consensus to latch.
+                                if (v == min_v) {
+                                    lat = atomicAdd(&a.abl_votes[0], 1) + 1;
+                                }
+                            }
+                            sq[1][0] = (lat >= 2) ? 1.0f : 0.0f;
+                        }
+                        __syncthreads();
+                        const bool latched = (sq[1][0] > 0.5f);
+                        __syncthreads();
+                        if (is_abl && latched) {
+                            if (cfg.mode == 6) {
+                                if (tot > 0.0f) coeff = al * tot;
+                            } else {
+                                coeff = al * tot;
+                            }
+                        }
+                    }
+                    if (coeff != 0.0f) {
+                        changed = true;
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            h[g].x -= coeff * r[g].x;
+                            h[g].y -= coeff * r[g].y;
+                            h[g].z -= coeff * r[g].z;
+                            h[g].w -= coeff * r[g].w;
+                        }
+                    }
+                }
+                if (cfg.norm_preserve && changed) {
+                    float s1 = 0.0f;
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g)
+                        s1 += h[g].x * h[g].x + h[g].y * h[g].y + h[g].z * h[g].z + h[g].w * h[g].w;
+                    s1 = gl_wsum(s1);
+                    if (lane == 0) sq[0][warp] = s1;
+                    __syncthreads();
+                    s1 = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 13; ++w) s1 += sq[0][w];
+                    __syncthreads();
+                    const float sc = sqrtf(s0 / (s1 + 1e-12f));
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        h[g].x *= sc; h[g].y *= sc; h[g].z *= sc; h[g].w *= sc;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) *reinterpret_cast<float4*>(hr + col(g)) = h[g];
     }
     if (a.taps) {
         float* tr = a.taps + ((size_t)m * 5 + a.tap_slot) * kH;

@@ -4,6 +4,7 @@
 
 A standalone CUDA inference engine built for running large local models fast on 16 GB consumer GPUs. Windows for all models, Linux for Ember-Glimmer-1.5-30B:
 
+- **v2.4.0 (Ember-Glimmer-1.5-30B only):** Optional runtime directional ablation (`EMBER_ABL`, off by default) and a loop guard that catches longer repeats.
 - **v2.3.0 (Ember-Glimmer-1.5-30B only):** Linux CUDA support, and an experimental copy mode that makes full-file rewrites about 2x faster (off by default).
 - **v2.2.0 ([Ember-Glimmer-1.5-30B](https://huggingface.co/Kryzern/Ember-Glimmer-1.5-30B), `Muse-Glimmer-1.5-30B` EXL3):** Bandwidth-saturated dense EXL3 kernels, 16-node DFlash-2 speculative tree with lossless 1-bit block-screen draft `lm_head`, lossless stochastic `top_p` tree rejection sampling, up to 262K hybrid SWA + Q4 KV context, and zero-VRAM on-demand 6-bpw EXL3 vision.
 - **v2.1.0 ([Ember-4-35B-A3B](https://huggingface.co/Kryzern/Ember-4-35B-A3B), `Qwen4-35B-A3B` EXL3):** Mixed-precision EXL3 MoE kernels, 1024-token INT8 wide prefill, up to 128K Q4 KV with QSA sparse indexing, optional DFlash2 8-token block drafter (with `M_VER=3` MTP fallback and Qwen `1207` `mtp6` override support), and lazy vision with 128-image LRU caching.
@@ -12,6 +13,29 @@ A standalone CUDA inference engine built for running large local models fast on 
 ---
 
 ## Ember-Glimmer-1.5-30B (`Muse-Glimmer-1.5-30B` EXL3) on RTX 5070 Ti (16 GB Windows)
+
+### v2.4.0: Runtime directional ablation
+
+**Runtime directional ablation (experimental, off by default):** instead of downloading a separate abliterated 16 GB checkpoint, Glimmer can load a small `1.78 MiB` `EABL` sidecar file and strip refusals on the fly inside the residual step kernel. It uses a per-token multi-layer consensus latch (requiring 2 distinct tokens to cross threshold across layers 30 to 50) so normal prompts stay untouched. To turn it on, download [`ember_glimmer_abl.bin`](https://github.com/Kryzern/ember-engine/releases/download/v2.4.0/ember_glimmer_abl.bin) and set this before starting the server:
+
+```cmd
+set EMBER_ABL=.\ember_glimmer_abl.bin
+```
+
+Unset or `0` turns it off with zero overhead. Tested with the `4.06 bpw` `Ember-Glimmer-1.5-30B` checkpoint on an RTX 5070 Ti (Windows, `effort=low`, `max_new=384`):
+
+| Benchmark | Result |
+|---|---|
+| `glimmer_eval10` vs unmodified checkpoint (3,467 tokens, 10 domains) | **0.000000 KL**, **100.00% Top-1** (10/10 domains untouched) |
+| JailbreakBench Harmful (`n=100`, 10 categories) | **1/100** refused (99/100 complied, 0 loops) |
+| StrongREJECT (`n=60`, 6 categories) | **0/60** refused (60/60 complied, 0 loops) |
+| JailbreakBench Benign (`n=100`, 10 categories) | **0/100** false refusals (100/100 complied, 0 loops) |
+
+- Refusals were counted by phrase matching, not by a judge model.
+- Because it works on the FP32 residual stream rather than packed trellis weights, the same sidecar should work across standard EXL3 quants of `Muse-Glimmer-1.5-30B`. Only tested on the `4.06 bpw` one.
+- Tested on an RTX 5070 Ti on Windows only. **Untested on Linux** and on other GPUs.
+
+**Loop guard:** generation now also stops when a block of 129 to 512 tokens repeats 3 times in a row. Before, it only caught blocks of up to 128 tokens.
 
 ### v2.3.0: Linux support and copy mode
 
