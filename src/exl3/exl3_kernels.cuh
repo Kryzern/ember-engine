@@ -12,6 +12,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#ifdef __HIP_PLATFORM_AMD__
+#include "../rocm/ember_mma_hip.cuh"
+#endif
 
 namespace ember::exl3 {
 
@@ -41,8 +44,16 @@ __device__ __forceinline__ uint32_t decode_codebook_x2_u32(uint32_t w0, uint32_t
     } else if constexpr (CB == 1) {
         uint32_t x0 = w0 * 0xCBAC1FEDu;
         uint32_t x1 = w1 * 0xCBAC1FEDu;
+#ifdef __HIP_PLATFORM_AMD__
+        x0 = (x0 & 0x8fff8fffu) ^ 0x3b603b60u;
+#else
         asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+#endif
+#ifdef __HIP_PLATFORM_AMD__
+        x1 = (x1 & 0x8fff8fffu) ^ 0x3b603b60u;
+#else
         asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+#endif
         half2 h0 = *reinterpret_cast<const half2*>(&x0);
         half2 h1 = *reinterpret_cast<const half2*>(&x1);
         half2 res = __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
@@ -50,8 +61,16 @@ __device__ __forceinline__ uint32_t decode_codebook_x2_u32(uint32_t w0, uint32_t
     } else {
         uint32_t x0 = w0 * 89226354u + 64248484u;
         uint32_t x1 = w1 * 89226354u + 64248484u;
+#ifdef __HIP_PLATFORM_AMD__
+        x0 = (x0 & 0x8fff8fffu) ^ 0x3b603b60u;
+#else
         asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+#endif
+#ifdef __HIP_PLATFORM_AMD__
+        x1 = (x1 & 0x8fff8fffu) ^ 0x3b603b60u;
+#else
         asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+#endif
         half2 h0 = *reinterpret_cast<const half2*>(&x0);
         half2 h1 = *reinterpret_cast<const half2*>(&x1);
         half2 res = __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
@@ -70,7 +89,11 @@ __device__ __forceinline__ uint32_t bfe16_const(uint32_t src) {
     else if constexpr (POS == 16) return src >> 16;
     else {
         uint32_t dst;
+#ifdef __HIP_PLATFORM_AMD__
+        dst = (src >> POS) & 0xFFFFu;
+#else
         asm("bfe.u32 %0, %1, %2, 16;" : "=r"(dst) : "r"(src), "n"(POS));
+#endif
         return dst;
     }
 }
@@ -311,11 +334,15 @@ void exl3_gemv_mma_kernel(
                 }
                 uint32_t a0, a1, a2, a3;
                 dq8_reg_to_mma_a<K_BITS, CB, HALF>(r0, 0u, t_off, a0, a1, a2, a3);
+#ifdef __HIP_PLATFORM_AMD__
+                ember::rocm::mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                     : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
                 r0 = n0;
             }
         } else {
@@ -350,11 +377,15 @@ void exl3_gemv_mma_kernel(
                 uint32_t a2 = dq_pair_s(t_off + 2);
                 uint32_t a1 = dq_pair_s(t_off + 4);
                 uint32_t a3 = dq_pair_s(t_off + 6);
+#ifdef __HIP_PLATFORM_AMD__
+                ember::rocm::mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                     : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
             }
         }
     }
