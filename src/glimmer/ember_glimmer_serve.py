@@ -11,9 +11,12 @@ backed by the native CUDA worker (glimmer_worker.exe on Windows, glimmer_worker 
 
 import argparse
 import base64
+import codecs
 import collections
+from collections import OrderedDict
 import datetime
 import hashlib
+import heapq
 import html
 import http.server
 import io
@@ -40,6 +43,12 @@ try:
 except ImportError:
     _PILImage = None
     _np = None
+
+try:
+    # Optional Rust tokenizer fast path (same tokenizer.json, exact same ids).
+    from tokenizers import Tokenizer as _HFTokenizer
+except Exception:
+    _HFTokenizer = None
 
 
 # -----------------------------------------------------------------------------
@@ -198,15 +207,49 @@ def _glimmer_pretokenize(text: str) -> list[str]:
 
 class GlimmerBpeTokenizer:
     def __init__(self, tokenizer_json_path: str):
-        t0 = time.time()
+        t0 = time.perf_counter()
+        self._hf = None
+        if _HFTokenizer is not None and os.environ.get("EMBER_FAST_TOKENIZER", "1") != "0":
+            try:
+                hf = _HFTokenizer.from_file(tokenizer_json_path)
+                hf.no_truncation()
+                hf.no_padding()
+                self.vocab = hf.get_vocab()
+                self.specials = {
+                    at.content: tid for tid, at in hf.get_added_tokens_decoder().items()
+                    if at.special or at.content.startswith("<|")
+                }
+                self._hf = hf
+            except Exception as e:
+                print(f"[GLIMMER-TOK] fast tokenizer disabled: {e}", flush=True)
+        if self._hf is None:
+            self._load_python(tokenizer_json_path)
+        self.id2tok = {v: k for k, v in self.vocab.items()}
+        self.b2u = _bytes_to_unicode()
+        self.u2b = {v: k for k, v in self.b2u.items()}
+        # Cache complete, independent fields between control tokens. Never split
+        # within a BPE word. Bound both total storage and entry count.
+        self._segments = OrderedDict()
+        self._cache_size = 0
+        self._cache_limit = max(0, int(os.environ.get("EMBER_TOKEN_CACHE_MIB", "16"))) * 1024**2
+        spec = sorted(self.specials, key=len, reverse=True)
+        if spec and all(re.fullmatch(r"<\|[^<>|]+\|>", s) for s in spec):
+            self._spec_re = re.compile(r"<\|[^<>|]+\|>")
+        else:
+            self._spec_re = re.compile("|".join(map(re.escape, spec))) if spec else None
+        print(
+            f"[GLIMMER-TOK] Loaded {len(self.vocab)} vocab in {time.perf_counter()-t0:.2f}s"
+            f" (fast={'on' if self._hf is not None else 'off'})",
+            flush=True,
+        )
+
+    def _load_python(self, tokenizer_json_path: str):
         with open(tokenizer_json_path, "r", encoding="utf-8") as f:
             tj = json.load(f)
-        self.vocab: dict[str, int] = dict(tj["model"]["vocab"])
-        self.id2tok: dict[int, str] = {v: k for k, v in self.vocab.items()}
+        self.vocab = tj["model"]["vocab"]
         self.specials: dict[str, int] = {}
         for at in tj.get("added_tokens", []):
             self.vocab[at["content"]] = at["id"]
-            self.id2tok[at["id"]] = at["content"]
             if at.get("special", False) or at["content"].startswith("<|"):
                 self.specials[at["content"]] = at["id"]
 
@@ -219,18 +262,47 @@ class GlimmerBpeTokenizer:
                 a, b = m[0], m[1]
             self.bpe_ranks[(a, b)] = i
 
-        self.b2u = _bytes_to_unicode()
-        self.u2b = {v: k for k, v in self.b2u.items()}
         self._bpe_cache: dict[str, list[str]] = {}
-        # Longest-first special token splitter so encode_with_specials handles <|start|>, <|message|>, <|eot|>, etc.
-        spec_list = sorted(self.specials.keys(), key=len, reverse=True)
-        self._spec_re = re.compile("|".join(re.escape(s) for s in spec_list)) if spec_list else None
-        print(f"[GLIMMER-TOK] Loaded {len(self.vocab)} vocab + {len(self.bpe_ranks)} merges in {time.time()-t0:.2f}s", flush=True)
+
+    def _bpe_long(self, token: str) -> list[str]:
+        # A long CJK run can be a single pre-token. Re-scanning that whole
+        # string after every merge is quadratic. Maintain left/right links and
+        # update only the two adjacent ranks, breaking ties left-to-right.
+        pieces = list(token)
+        n = len(pieces)
+        prev = list(range(-1, n - 1))
+        nxt = list(range(1, n + 1))
+        pending = []
+
+        def enqueue(i):
+            if i >= 0 and nxt[i] < n:
+                rank = self.bpe_ranks.get((pieces[i], pieces[nxt[i]]))
+                if rank is not None:
+                    heapq.heappush(pending, (rank, i))
+
+        for i in range(n - 1):
+            enqueue(i)
+        while pending:
+            rank, i = heapq.heappop(pending)
+            j = nxt[i]
+            # Entries invalidated by a neighboring merge stay in the heap.
+            if not pieces[i] or j == n or self.bpe_ranks.get((pieces[i], pieces[j])) != rank:
+                continue
+            pieces[i] += pieces[j]
+            pieces[j] = ""
+            nxt[i] = nxt[j]
+            if nxt[i] < n:
+                prev[nxt[i]] = i
+            enqueue(prev[i])
+            enqueue(i)
+        return [s for s in pieces if s]
 
     def _bpe(self, token: str) -> list[str]:
         cached = self._bpe_cache.get(token)
         if cached is not None:
             return cached
+        if len(token) > 128:
+            return self._bpe_long(token)
         word = tuple(token)
         if len(word) <= 1:
             return [token]
@@ -266,6 +338,8 @@ class GlimmerBpeTokenizer:
     def encode_plain(self, text: str) -> list[int]:
         if not text:
             return []
+        if self._hf is not None:
+            return self._hf.encode(text, add_special_tokens=False).ids
         ids: list[int] = []
         for chunk in _glimmer_pretokenize(text):
             u_chunk = "".join(self.b2u[b] for b in chunk.encode("utf-8"))
@@ -279,18 +353,39 @@ class GlimmerBpeTokenizer:
                         ids.append(st)
         return ids
 
+    def _encode_segment(self, text):
+        # Called under req_lock. Do not retain tiny, arbitrary user fragments.
+        if not self._cache_limit or len(text) < 64:
+            return self.encode_plain(text)
+        hit = self._segments.get(text)
+        if hit is not None:
+            self._segments.move_to_end(text)
+            return hit[0]
+        ids = self.encode_plain(text)
+        size = sys.getsizeof(text) + sys.getsizeof(ids) + 32 * len(ids) + 256
+        if size <= self._cache_limit:
+            while self._cache_size + size > self._cache_limit or len(self._segments) >= 1024:
+                _, (_, cost) = self._segments.popitem(last=False)
+                self._cache_size -= cost
+            self._segments[text] = (ids, size)
+            self._cache_size += size
+        return ids
+
     def encode_with_specials(self, text: str) -> list[int]:
         if not self._spec_re:
             return self.encode_plain(text)
         ids: list[int] = []
         pos = 0
         for m in self._spec_re.finditer(text):
+            special = self.specials.get(m.group(0))
+            if special is None:
+                continue
             if m.start() > pos:
-                ids.extend(self.encode_plain(text[pos:m.start()]))
-            ids.append(self.specials[m.group(0)])
+                ids.extend(self._encode_segment(text[pos:m.start()]))
+            ids.append(special)
             pos = m.end()
         if pos < len(text):
-            ids.extend(self.encode_plain(text[pos:]))
+            ids.extend(self._encode_segment(text[pos:]))
         return ids
 
     def decode_token(self, tid: int, pending_bytes: bytearray) -> str:
@@ -301,12 +396,11 @@ class GlimmerBpeTokenizer:
             b = self.u2b.get(ch)
             if b is not None:
                 pending_bytes.append(b)
-        try:
-            text = pending_bytes.decode("utf-8")
-            pending_bytes.clear()
-            return text
-        except UnicodeDecodeError:
-            return ""
+        # Keep only an incomplete trailing sequence. A single invalid byte must
+        # never swallow the remainder of a Chinese/emoji response.
+        text, used = codecs.utf_8_decode(pending_bytes, "replace", False)
+        del pending_bytes[:used]
+        return text
 
 
 # -----------------------------------------------------------------------------
@@ -322,6 +416,17 @@ REASONING_EFFORT_MAP = {
     "xhigh": 512,
     "max": 512,
 }
+
+# Sampling defaults exactly follow the official generation_config.json
+# (temp=1.0 / top_p=0.95 / top_k=64), so output quality matches upstream.
+# Env overrides remain available, and explicit per-request values always win.
+DEFAULT_TEMPERATURE = float(os.environ.get("EMBER_DEFAULT_TEMPERATURE", "1.0"))
+DEFAULT_TOP_P = float(os.environ.get("EMBER_DEFAULT_TOP_P", "0.95"))
+DEFAULT_TOP_K = int(os.environ.get("EMBER_DEFAULT_TOP_K", "64"))
+DEFAULT_REP_PENALTY = float(os.environ.get("EMBER_DEFAULT_REP_PENALTY", "1.0"))
+DEFAULT_PRES_PENALTY = float(os.environ.get("EMBER_DEFAULT_PRES_PENALTY", "0.0"))
+# Match chat_template.jinja at every output budget (its own default is xhigh).
+DEFAULT_REASONING_EFFORT = os.environ.get("EMBER_REASONING_EFFORT", "xhigh")
 
 
 def _esc(val) -> str:
@@ -410,8 +515,18 @@ def _render_atem(tc: dict) -> str:
     return "".join(lines)
 
 
-def _fn_line(name: str, fn: dict) -> str:
+def _fn_line(name: str, fn: dict, deferred: bool = False, deferred_render_mode: str = "tool_name_and_description") -> str:
     desc = fn.get("description") or ""
+    if deferred:
+        desc = (
+            "[deferred: use tool_search to load full schema]"
+            if deferred_render_mode == "tool_name_only"
+            else desc + " [deferred: use tool_search to load full schema]"
+        )
+        return (
+            f'\n{{"name": {_esc(json.dumps(name, ensure_ascii=False))}, '
+            f'"description": {_esc(json.dumps(desc, ensure_ascii=False))}, "defer_loading": true}}'
+        )
     p = fn.get("parameters") or {}
     if isinstance(p, dict) and len(p) == 0:
         p_str = '{"type": "object", "properties": {}, "additionalProperties": false}'
@@ -426,7 +541,7 @@ def _fn_line(name: str, fn: dict) -> str:
     )
 
 
-def _render_tool_defs(tools: list) -> str:
+def _render_tool_defs(tools: list, deferred_render_mode: str = "tool_name_and_description") -> str:
     header = (
         "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
         'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n'
@@ -446,16 +561,44 @@ def _render_tool_defs(tools: list) -> str:
         if tool.get("type") == "namespace":
             ns_name = tool.get("name", "")
             ns_desc = tool.get("description") or ""
-            meta += f'\n{{"name": {_esc(json.dumps(ns_name))}, "description": {_esc(json.dumps(ns_desc))}}}'
-            for m in tool.get("tools") or []:
+            ns_deferred = bool(tool.get("defer_loading"))
+            members = tool.get("tools") or []
+            # Same eager/deferred rules as chat_template.jinja: a member only stays eager when
+            # the namespace mixes deferred and explicitly eager functions.
+            has_deferred = False
+            has_eager = False
+            for m in members:
                 mfn = m.get("function", m) if isinstance(m, dict) else {}
-                fns += _fn_line(f"{ns_name}.{mfn.get('name', '')}", mfn)
+                d = mfn.get("defer_loading", None)
+                has_deferred = has_deferred or (d is not False)
+                has_eager = has_eager or (d is False)
+            if ns_deferred:
+                if deferred_render_mode == "tool_name_only":
+                    ns_desc = "[deferred: use tool_search to load descriptions and schemas]"
+                else:
+                    ns_desc = (ns_desc + " " if ns_desc else "") + "[deferred: use tool_search to discover functions]"
+            ns_extra = ', "has_deferred_functions": true' if ns_deferred else ""
+            meta += (
+                f'\n{{"name": {_esc(json.dumps(ns_name, ensure_ascii=False))}, '
+                f'"description": {_esc(json.dumps(ns_desc, ensure_ascii=False))}{ns_extra}}}'
+            )
+            for m in members:
+                mfn = m.get("function", m) if isinstance(m, dict) else {}
+                d = mfn.get("defer_loading", None)
+                eager = has_deferred and has_eager and (d is False)
+                if (not ns_deferred) or eager or deferred_render_mode == "tool_name_only":
+                    df = (not eager) if ns_deferred else (d is not None and bool(d))
+                    fns += _fn_line(
+                        f"{ns_name}.{mfn.get('name', '')}", mfn, df, deferred_render_mode
+                    )
         else:
             fn = tool.get("function", tool)
             if not loose:
                 meta += '\n{"name": "", "description": ""}'
                 loose = True
-            fns += _fn_line(fn.get("name", ""), fn)
+            fns += _fn_line(
+                fn.get("name", ""), fn, bool(fn.get("defer_loading")), deferred_render_mode
+            )
 
     footer = (
         "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
@@ -508,14 +651,27 @@ def _render_valid_recipients(tools: list | None) -> str:
 def render_glimmer_chat(
     messages: list[dict],
     tools: list | None = None,
-    reasoning_effort: str = "high",
+    reasoning_effort: str = "xhigh",
     response_format: dict | None = None,
     current_date: str | None = None,
     add_generation_prompt: bool = True,
     on_image=None,
+    deferred_render_mode: str = "tool_name_and_description",
+    cutoff_date: str = "2026-02-28",
 ) -> str:
-    eff_key = str(reasoning_effort or "high").lower()
-    strength = REASONING_EFFORT_MAP.get(eff_key, 256)
+    if reasoning_effort is None or reasoning_effort == "":
+        reasoning_effort = "xhigh"
+    if not isinstance(reasoning_effort, str):
+        raise ValueError(f"Unsupported reasoning_effort: {reasoning_effort!r}. Expected one of: low, medium, high, xhigh.")
+    eff_key = reasoning_effort.strip().lower()
+    if eff_key not in REASONING_EFFORT_MAP:
+        raise ValueError(
+            f"Unsupported reasoning_effort: {reasoning_effort!r}. "
+            "Expected one of: low, medium, high, xhigh (aliases: off, none, minimal, max)."
+        )
+    strength = REASONING_EFFORT_MAP[eff_key]
+    if deferred_render_mode is None:
+        deferred_render_mode = "tool_name_and_description"
     if current_date is None:
         current_date = datetime.date.today().strftime("%Y-%m-%d")
 
@@ -533,14 +689,14 @@ def render_glimmer_chat(
 
     sys_parts = [
         "You are an open source large language model trained by Meta Superintelligence Labs",
-        "Knowledge cutoff: 2026-02-28.",
+        f"Knowledge cutoff: {cutoff_date}.",
     ]
     if current_date:
         sys_parts.append(f"Current date: {current_date}.")
     if instructions:
         sys_parts.append(instructions)
     if tools:
-        sys_parts.append(_render_tool_defs(tools).strip())
+        sys_parts.append(_render_tool_defs(tools, deferred_render_mode=deferred_render_mode).strip())
     if (
         isinstance(response_format, dict)
         and response_format.get("type") == "json_schema"
@@ -549,6 +705,8 @@ def render_glimmer_chat(
     ):
         sch = json.dumps(response_format["json_schema"]["schema"], ensure_ascii=False)
         sys_parts.append(f"In your final response to the user's latest message the output must adhere to the following json schema: {_esc(sch)}")
+    elif isinstance(response_format, dict) and response_format.get("type") == "json_object":
+        sys_parts.append("Return exactly one valid JSON object as the final answer, without Markdown or extra text.")
     if "reasoning strength:" not in (instructions or "").lower():
         sys_parts.append(f"Reasoning strength: {strength}.")
     sys_parts.append(_render_valid_recipients(tools).strip())
@@ -563,7 +721,16 @@ def render_glimmer_chat(
         if role in ("system", "developer"):
             out.append(f"<|start|>{role}<|message|>{_render_content(msg.get('content'), on_image=on_image)}<|eot|>")
         elif role == "user":
-            out.append(f"<|start|>user<|message|>{_render_content(msg.get('content'), on_image=on_image)}<|eot|>")
+            ts_prefix = ""
+            if msg.get("render_timestamp") and msg.get("timestamp"):
+                ts = msg["timestamp"]
+                if isinstance(ts, str):
+                    ts_prefix = f"[{_esc_header(ts)}] "
+                elif hasattr(ts, "strftime"):
+                    ts_prefix = f"[{ts.strftime('%a %Y-%m-%d %H:%M %Z').strip()}] "
+            out.append(
+                f"<|start|>user<|message|>{ts_prefix}{_render_content(msg.get('content'), on_image=on_image)}<|eot|>"
+            )
         elif role == "tool":
             tname = msg.get("name")
             if not tname:
@@ -600,10 +767,34 @@ def render_glimmer_chat(
     return "".join(out)
 
 
+# Context kept free: the worker stops when a full 16-token round no longer fits, and
+# guarded_glimmer_stream may insert a few tokens of its own.
+CTX_RESERVE = 32
+
+
+class ContextLengthError(ValueError):
+    """The prompt does not fit in the context window. Sent to the client as HTTP 400."""
+
+
+def prepare_chat(tok, messages, tools, max_tokens, max_ctx, reasoning_effort=None, **kwargs):
+    """Render, tokenize, and reserve room for the response for either response path."""
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
+    effort = reasoning_effort or DEFAULT_REASONING_EFFORT
+    text = render_glimmer_chat(messages, tools, effort, **kwargs)
+    ids = tok.encode_with_specials(text)
+    available = max_ctx - len(ids) - CTX_RESERVE
+    if available < 1:
+        raise ContextLengthError(
+            f"The prompt has {len(ids)} tokens and does not fit in the {max_ctx} token context."
+        )
+    return ids, min(max_tokens, available), effort
+
+
 # -----------------------------------------------------------------------------
 # <atem:function_calls> Tool-Call Parser
 # -----------------------------------------------------------------------------
-_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">\r?\n?([\s\S]*?)(?:</atem:invoke>|$)')
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">\r?\n?([\s\S]*?)</atem:invoke>')
 _ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">([\s\S]*?)</atem:parameter>')
 
 
@@ -611,6 +802,19 @@ def _tool_param_schemas(fn_name: str, tools: list | None) -> dict:
     for t in tools or []:
         if not isinstance(t, dict):
             continue
+        if t.get("type") == "namespace":
+            ns = t.get("name", "")
+            if ns and "." in fn_name:
+                prefix, member = fn_name.split(".", 1)
+                if prefix != ns:
+                    continue
+                for m in t.get("tools") or []:
+                    mfn = m.get("function", m) if isinstance(m, dict) else {}
+                    if mfn.get("name") == member:
+                        params = mfn.get("parameters") or {}
+                        props = params.get("properties") or {}
+                        return props if isinstance(props, dict) else {}
+                continue
         fn = t.get("function", t)
         if isinstance(fn, dict) and fn.get("name") == fn_name:
             params = fn.get("parameters") or {}
@@ -696,6 +900,7 @@ class GlimmerWorkerBridge:
         self.req_lock = threading.Lock()
         self.args = (worker_exe, model_dir, max_ctx)
         self.max_ctx = max_ctx
+        self._has_images = False
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
         self.last_stop: str | None = None  # stop= of the last DONE (eos, length, ctx, loop, cancel); None if not reported
         self.exit_method: str | None = None
@@ -704,6 +909,8 @@ class GlimmerWorkerBridge:
         self._launch()
 
     def clear_images(self):
+        if not self._has_images:
+            return
         with self.lock:
             self.ensure_alive()
             self.proc.stdin.write("CLEAR_IMGS\n")
@@ -711,6 +918,7 @@ class GlimmerWorkerBridge:
             for line in self.proc.stdout:
                 if line.strip() == "IMG_CLEARED":
                     break
+            self._has_images = False
 
     def encode_image_url(self, url: str) -> int:
         if _PILImage is None or _np is None:
@@ -749,6 +957,7 @@ class GlimmerWorkerBridge:
                         s = line.strip()
                         if s.startswith("IMG_OK "):
                             n_tok = int(s.split()[1])
+                            self._has_images = True
                             print(f"[IMG] {img.width}x{img.height} -> {n_tok} tokens (hash={h_key})", flush=True)
                             return n_tok
                         if s == "IMG_ERR":
@@ -785,6 +994,7 @@ class GlimmerWorkerBridge:
     def _launch(self):
         worker_exe, model_dir, max_ctx = self.args
         self.ready = False
+        self._has_images = False
         self.stderr_tail.clear()
         print(f"[GLIMMER-SERVE] Launching {worker_exe} ({model_dir}, ctx={max_ctx}) ...", flush=True)
         try:
@@ -857,7 +1067,7 @@ class GlimmerWorkerBridge:
             cmd = (
                 f"GENX {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} "
                 f"{repetition_penalty:.4f} {presence_penalty:.4f} "
-                + " ".join(str(i) for i in prompt_ids)
+                + " ".join(map(str, prompt_ids))
                 + "\n"
             )
             try:
@@ -960,7 +1170,7 @@ class GlimmerTurnParser:
         self.state = "header"  # header -> body
         self.hdr_buf = ""
         self.recipient = "user"
-        self.tool_buf = ""
+        self.tool_buf = []
         self.seen_self = False
         self.seen_user_content = False
         self.seen_tool_call = False
@@ -987,7 +1197,7 @@ class GlimmerTurnParser:
             m = re.search(r"to=([^\s<>]+)", self.hdr_buf)
             self.recipient = m.group(1).strip() if m else "user"
             self.hdr_buf = ""
-            self.tool_buf = ""
+            self.tool_buf.clear()
             self.state = "body"
             if self.recipient == "self":
                 self.seen_self = True
@@ -1005,7 +1215,7 @@ class GlimmerTurnParser:
             events.append(("content", piece))
         else:
             # Tool recipient (e.g., to=read_file or to=tool)
-            self.tool_buf += piece
+            self.tool_buf.append(piece)
         return events
 
     def finish(self) -> list[tuple[str, object]]:
@@ -1014,66 +1224,88 @@ class GlimmerTurnParser:
     def _flush_segment(self) -> list[tuple[str, object]]:
         events: list[tuple[str, object]] = []
         if self.state == "body" and self.recipient not in ("self", "user", "commentary") and self.tool_buf:
-            parsed = parse_atem_tool_calls(self.tool_buf, self.tools)
+            body = "".join(self.tool_buf)
+            parsed = parse_atem_tool_calls(body, self.tools)
             if parsed:
                 for call in parsed:
                     self.seen_tool_call = True
                     events.append(("tool_call", call))
-            else:
+            elif "<atem:" not in body:
                 # Fallback: if model wrote plain text under an unknown recipient, surface it
                 self.seen_user_content = True
-                events.append(("content", self.tool_buf))
-            self.tool_buf = ""
+                events.append(("content", body))
+            self.tool_buf.clear()
         return events
 
 
-def guarded_glimmer_stream(worker, tok: GlimmerBpeTokenizer, prompt_ids: list[int], max_tokens: int, tools, *samp):
+_GLIMMER_CONTROL_TOKENS = {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}
+
+
+def _is_noise_special(tok: GlimmerBpeTokenizer, piece: str) -> bool:
+    """Stray reserved/control special tokens must never leak into visible text/tool args."""
+    return bool(piece) and piece in tok.specials and piece not in _GLIMMER_CONTROL_TOKENS
+
+
+def guarded_glimmer_stream(worker, tok: GlimmerBpeTokenizer, prompt_ids: list[int], max_tokens: int, tools, *samp, stats=None):
     """Streams tokens from glimmer_worker and recovers from Glimmer's empty-reply thought-channel quirk:
-    if the model finishes `to=self` with <|eot|> and emits zero user content & zero tool calls,
+    if the model finishes a turn with <|eot|> and emits zero user content & zero tool calls,
     we inject `<|eom|><|start|>assistant to=user<|message|>` and continue via prefix cache!
+    `samp` is passed through to worker.generate_stream (sampling parameters and client_gone).
     """
     parser = GlimmerTurnParser(tools=tools)
     pending = bytearray()
-    all_ids = list(prompt_ids)
+    generated = []
     n_comp = 0
 
-    for tid in worker.generate_stream(all_ids, max_tokens, *samp):
-        all_ids.append(tid)
+    for tid in worker.generate_stream(prompt_ids, max_tokens, *samp):
+        generated.append(tid)
         n_comp += 1
+        if pending and tok.id2tok.get(tid) in _GLIMMER_CONTROL_TOKENS:
+            pending.clear()
+            for ev in parser.feed("\ufffd"):
+                yield ev, n_comp
         piece = tok.decode_token(tid, pending)
+        if _is_noise_special(tok, piece):
+            continue
         for ev in parser.feed(piece):
             yield ev, n_comp
 
     for ev in parser.finish():
         yield ev, n_comp
 
-    # Empty-reply guard: thought channel ran, then hit <|eot|> without writing to=user or any tool call
+    # Empty-reply guard: thought channel ran, then hit <|eot|> without writing to=user or any tool call.
+    truncated = n_comp >= max_tokens
     if parser.seen_self and not parser.seen_user_content and not parser.seen_tool_call and n_comp < max_tokens - 16:
-        print("[GLIMMER-GUARD] Empty reply after to=self; forcing <|eom|><|start|>assistant to=user<|message|>", flush=True)
         nudge = tok.encode_with_specials("<|eom|><|start|>assistant to=user<|message|>")
-        all_ids.extend(nudge)
-        rem = max_tokens - n_comp
-        pending2 = bytearray()
-        for tid in worker.generate_stream(all_ids, rem, *samp):
-            n_comp += 1
-            piece = tok.decode_token(tid, pending2)
-            if piece in ("<|eot|>", "<|end_of_text|>", "<|eom|>"):
-                break
-            if piece:
-                yield ("content", piece), n_comp
+        while generated and tok.id2tok.get(generated[-1]) in ("<|eot|>", "<|end_of_text|>", "<|eom|>"):
+            generated.pop()
+        all_ids = prompt_ids + generated + nudge
+        rem = min(max_tokens - n_comp, worker.max_ctx - len(all_ids) - CTX_RESERVE)
+        if rem > 0:
+            print("[GLIMMER-GUARD] Empty reply after reasoning; requesting a final answer", flush=True)
+            pending.clear()
+            end = n_comp + rem
+            for tid in worker.generate_stream(all_ids, rem, *samp):
+                n_comp += 1
+                piece = tok.decode_token(tid, pending)
+                if piece in _GLIMMER_CONTROL_TOKENS:
+                    break
+                if piece and not _is_noise_special(tok, piece):
+                    yield ("content", piece), n_comp
+            truncated = n_comp >= end
+        else:
+            truncated = True
 
-    # Tokens that produced no event still count towards the limit
-    yield ("end", None), n_comp
+    if stats is not None:
+        stats["n_comp"] = n_comp
+        stats["truncated"] = truncated
 
 
-# Context kept free: the worker stops when a full 16-token round no longer fits, and
-# guarded_glimmer_stream may insert a few tokens of its own.
-CTX_RESERVE = 32
-
-
-def _finish_reason(n_comp: int, max_tokens: int, has_tool_calls: bool) -> str:
+def _finish_reason(n_comp: int, max_tokens: int, has_tool_calls: bool, truncated: bool | None = None) -> str:
     """Hitting the limit wins over tool calls: a call that was cut off may have incomplete arguments."""
-    if n_comp >= max_tokens:
+    if truncated is None:
+        truncated = n_comp >= max_tokens
+    if truncated:
         return "length"
     return "tool_calls" if has_tool_calls else "stop"
 
@@ -1084,6 +1316,7 @@ def _finish_reason(n_comp: int, max_tokens: int, has_tool_calls: bool) -> str:
 def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id: str):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, fmt, *args):
             pass
@@ -1098,6 +1331,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
             self.wfile.write(body)
 
         def _write_sse_chunk(self, payload_str: str):
+            # One write syscall per SSE event (chunk header + body + CRLF together).
             raw = payload_str.encode("utf-8")
             self.wfile.write(f"{len(raw):X}\r\n".encode("ascii") + raw + b"\r\n")
             self.wfile.flush()
@@ -1137,25 +1371,63 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                 return
             try:
                 self._chat()
-            except WorkerError as e:  # streams report it in-band; anything else fails before the headers
+            except WorkerError as e:  # streaming requests report failures in-band
                 print(f"[GLIMMER-SERVE] worker error: {e}", flush=True)
                 self._send_json(500, {"error": {"message": str(e), "type": "worker_error"}})
 
         def _chat(self):
-            clen = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(clen).decode("utf-8"))
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen < 0 or clen > 64 * 1024 * 1024:
+                    raise ValueError("invalid Content-Length")
+                req = json.loads(self.rfile.read(clen).decode("utf-8"))
+                if not isinstance(req, dict):
+                    raise ValueError("request body must be a JSON object")
 
-            messages = req.get("messages", [])
-            tools = req.get("tools") or None
-            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16384)
-            stream = bool(req.get("stream", False))
-            reasoning_effort = req.get("reasoning_effort", "high")
-            temperature = float(req.get("temperature", 1.0))
-            top_p = float(req.get("top_p", 0.95))
-            top_k = int(req.get("top_k", 64))
-            rep_pen = float(req.get("repetition_penalty", req.get("repeat_penalty", 1.0)))
-            pres_pen = float(req.get("presence_penalty", 0.0))
-            response_format = req.get("response_format")
+                messages = req.get("messages", [])
+                if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+                    raise ValueError("messages must be a list of objects")
+                tools = req.get("tools") or None
+                budget = req.get("max_tokens")
+                if budget is None:
+                    budget = req.get("max_completion_tokens")
+                max_tokens = 16384 if budget is None else int(budget)
+                stream = bool(req.get("stream", False))
+                stream_options = req.get("stream_options")
+                if stream_options is not None and not isinstance(stream_options, dict):
+                    raise ValueError("stream_options must be an object")
+                ctk = req.get("chat_template_kwargs") or {}
+                if not isinstance(ctk, dict):
+                    ctk = {}
+                reasoning_effort = (
+                    req.get("reasoning_effort")
+                    or ctk.get("reasoning_effort")
+                    or DEFAULT_REASONING_EFFORT
+                )
+                deferred_render_mode = ctk.get(
+                    "deferred_render_mode",
+                    req.get("deferred_render_mode", "tool_name_and_description"),
+                )
+                current_date = ctk.get("current_date", req.get("current_date"))
+                cutoff_date = ctk.get("cutoff_date", req.get("cutoff_date", "2026-02-28"))
+                v = req.get("temperature")
+                temperature = DEFAULT_TEMPERATURE if v is None else float(v)
+                v = req.get("top_p")
+                top_p = DEFAULT_TOP_P if v is None else float(v)
+                v = req.get("top_k")
+                top_k = DEFAULT_TOP_K if v is None else int(v)
+                v = req.get("repetition_penalty")
+                if v is None:
+                    v = req.get("repeat_penalty")
+                rep_pen = DEFAULT_REP_PENALTY if v is None else float(v)
+                v = req.get("presence_penalty")
+                pres_pen = DEFAULT_PRES_PENALTY if v is None else float(v)
+                if not all(map(math.isfinite, (temperature, top_p, rep_pen, pres_pen))):
+                    raise ValueError("sampling parameters must be finite")
+                response_format = req.get("response_format")
+            except (ValueError, TypeError, OverflowError) as e:
+                self._send_json(400, {"error": {"message": f"invalid request: {e}", "type": "invalid_request_error"}})
+                return
 
             with worker.req_lock:
                 worker.clear_images()
@@ -1168,33 +1440,38 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     return nt
 
                 try:
-                    prompt_text = render_glimmer_chat(
+                    prompt_ids, max_tokens, reasoning_effort = prepare_chat(
+                        tok=tok,
                         messages=messages,
                         tools=tools,
+                        max_tokens=max_tokens,
+                        max_ctx=worker.max_ctx,
                         reasoning_effort=reasoning_effort,
                         response_format=response_format,
                         on_image=_on_img,
+                        current_date=current_date,
+                        deferred_render_mode=deferred_render_mode,
+                        cutoff_date=cutoff_date,
                     )
                 except ImageError as e:
                     print(f"[IMG] {e}", flush=True)
                     self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                     return
-                prompt_ids = tok.encode_with_specials(prompt_text)
+                except ContextLengthError as e:
+                    self._send_json(400, {"error": {
+                        "message": str(e),
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }})
+                    return
+                except ValueError as e:
+                    self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                    return
                 print(
                     f"[REQ] prompt={len(prompt_ids)} max_tokens={max_tokens} temp={temperature} top_p={top_p} "
                     f"top_k={top_k} effort={reasoning_effort} tools={len(tools or [])} imgs={n_imgs}",
                     flush=True,
                 )
-
-                room = worker.max_ctx - len(prompt_ids) - CTX_RESERVE
-                if room < 1:
-                    self._send_json(400, {"error": {
-                        "message": f"The prompt has {len(prompt_ids)} tokens and does not fit in the {worker.max_ctx} token context.",
-                        "type": "invalid_request_error",
-                        "code": "context_length_exceeded",
-                    }})
-                    return
-                max_tokens = min(max_tokens, room)  # so running out of context also counts as "length"
 
                 cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
@@ -1210,7 +1487,8 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
 
                     tc_count = 0
                     n_comp = 0
-                    include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
+                    stats: dict = {}
+                    include_usage = bool((stream_options or {}).get("include_usage", False))
                     try:
                         init_chunk = {
                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
@@ -1221,9 +1499,8 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         for (kind, payload), n_comp in guarded_glimmer_stream(
                             worker, tok, prompt_ids, max_tokens, tools,
                             temperature, top_p, top_k, rep_pen, pres_pen, self._client_gone,
+                            stats=stats,
                         ):
-                            if kind == "end":
-                                break
                             if kind == "reasoning":
                                 delta = {"reasoning_content": payload}
                             elif kind == "content":
@@ -1240,11 +1517,13 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                                 "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
                                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                             }
-                            self._write_sse_chunk(f"data: {json.dumps(chunk)}\n\n")
+                            self._write_sse_chunk(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
 
+                        n_comp = stats.get("n_comp", n_comp)
+                        finish_reason = _finish_reason(n_comp, max_tokens, tc_count > 0, stats.get("truncated"))
                         done_chunk = {
                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": _finish_reason(n_comp, max_tokens, tc_count > 0)}],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                         }
                         self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
                         if include_usage:
@@ -1272,12 +1551,12 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                 else:
                     content_parts, think_parts, tool_calls = [], [], []
                     n_comp = 0
+                    stats = {}
                     for (kind, payload), n_comp in guarded_glimmer_stream(
                         worker, tok, prompt_ids, max_tokens, tools,
                         temperature, top_p, top_k, rep_pen, pres_pen, self._client_gone,
+                        stats=stats,
                     ):
-                        if kind == "end":
-                            break
                         if kind == "reasoning":
                             think_parts.append(payload)
                         elif kind == "content":
@@ -1289,6 +1568,8 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                                 "function": payload,
                             })
 
+                    n_comp = stats.get("n_comp", n_comp)
+                    finish_reason = _finish_reason(n_comp, max_tokens, bool(tool_calls), stats.get("truncated"))
                     msg: dict = {"role": "assistant", "content": "".join(content_parts) or None}
                     if think_parts:
                         msg["reasoning_content"] = "".join(think_parts)
@@ -1296,7 +1577,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         msg["tool_calls"] = tool_calls
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "message": msg, "finish_reason": _finish_reason(n_comp, max_tokens, bool(tool_calls))}],
+                        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
                         "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
                     })
 
