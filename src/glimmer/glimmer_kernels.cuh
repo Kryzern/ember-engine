@@ -680,6 +680,9 @@ struct GlResidualStep {
     const GlAblSlot* abl_cfg    = nullptr; // [kAblSlots]
     int*             abl_votes  = nullptr; // [1 + kWideM]: [0]=turn latched flag, [1+m]=per-token simultaneous vote count
     int              abl_slot   = 0;
+    const float*     tl_o_B     = nullptr; // [kH] rank-1 LoRA B for o_proj (nullptr = off)
+    const float*     tl_z       = nullptr; // [rows] scalar z = scale * (A . x)
+    float*           tl_save_in = nullptr; // [rows, kH] save post-in_norm unrotated input (nullptr = off)
 };
 
 constexpr int kResThreads = 416;
@@ -718,6 +721,11 @@ void gl_residual_step_kernel(GlResidualStep a) {
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             gl_reduce_rot_out(a.part, a.svh, a.split, a.rows, kH, m, col(g), v[g]);
+            if (a.tl_o_B) {
+                const float z = a.tl_z[m];
+                const float4 b = *reinterpret_cast<const float4*>(a.tl_o_B + col(g));
+                v[g][0] += z * b.x; v[g][1] += z * b.y; v[g][2] += z * b.z; v[g][3] += z * b.w;
+            }
             s += v[g][0] * v[g][0] + v[g][1] * v[g][1] + v[g][2] * v[g][2] + v[g][3] * v[g][3];
         }
         const float inv = inv_rms(s, 0, kPostNormEps);
@@ -867,6 +875,11 @@ void gl_residual_step_kernel(GlResidualStep a) {
         h[g].y *= inv * (a.pre_bias + pre[g].y);
         h[g].z *= inv * (a.pre_bias + pre[g].z);
         h[g].w *= inv * (a.pre_bias + pre[g].w);
+    }
+    if (a.tl_save_in) {
+        float* sr = a.tl_save_in + (size_t)m * kH;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) *reinterpret_cast<float4*>(sr + col(g)) = h[g];
     }
     if constexpr (Q8) {
         __shared__ float sm[N_ROT][13];
@@ -1026,19 +1039,27 @@ void gl_attn_merge_gate_rot_kernel(
     const half* __restrict__  gate_svh,
     const half* __restrict__  o_suh,
     half* __restrict__        x_rot,
-    int attn_splits, int used_splits, int split, int rows) {
+    int attn_splits, int used_splits, int split, int rows,
+    float* __restrict__       tl_x = nullptr,
+    const float* __restrict__ tl_gate_B = nullptr,
+    const float* __restrict__ tl_z = nullptr) {
     const int m = blockIdx.y, lane = threadIdx.x & 31;
     const int col = blockIdx.x * kHeadDim + lane * 4;
     const float4 o = gl_merge_attn(part_o, part_ml, ((size_t)m * kHeads + blockIdx.x) * attn_splits, used_splits);
     float g[4];
     gl_reduce_rot_out(gate_part, gate_svh, split, rows, kQDim, m, col, g);
+    if (tl_gate_B) {
+        const float z = tl_z[m];
+        const float4 gb = *reinterpret_cast<const float4*>(tl_gate_B + col);
+        g[0] += z * gb.x; g[1] += z * gb.y; g[2] += z * gb.z; g[3] += z * gb.w;
+    }
     const float4 su = gl_load_h4(o_suh + col);
-    float v[4] = {
-        o.x / (1.0f + expf(-g[0])) * su.x,
-        o.y / (1.0f + expf(-g[1])) * su.y,
-        o.z / (1.0f + expf(-g[2])) * su.z,
-        o.w / (1.0f + expf(-g[3])) * su.w,
-    };
+    const float x0 = o.x / (1.0f + expf(-g[0]));
+    const float x1 = o.y / (1.0f + expf(-g[1]));
+    const float x2 = o.z / (1.0f + expf(-g[2]));
+    const float x3 = o.w / (1.0f + expf(-g[3]));
+    if (tl_x) *reinterpret_cast<float4*>(tl_x + (size_t)m * kQDim + col) = make_float4(x0, x1, x2, x3);
+    float v[4] = { x0 * su.x, x1 * su.y, x2 * su.z, x3 * su.w };
     ember::exl3::warp_hadamard_128(v);
     gl_store_xrot(x_rot + (size_t)m * kQDim, col, v);
 }
@@ -1077,7 +1098,8 @@ __global__ __launch_bounds__(256)
 void gl_attn_merge_gate_rot_q8_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_ml, const float* __restrict__ gate_part,
     const half* __restrict__ gate_svh, const half* __restrict__ o_suh,
-    int8_t* __restrict__ xq, float* __restrict__ xs, int attn_splits, int split, const int* __restrict__ valid_rows) {
+    int8_t* __restrict__ xq, float* __restrict__ xs, int attn_splits, int split, const int* __restrict__ valid_rows,
+    float* __restrict__ tl_x = nullptr) {
     const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (m >= *valid_rows) return;
     __shared__ float sm[8];
@@ -1105,10 +1127,15 @@ void gl_attn_merge_gate_rot_q8_kernel(
         float gt[4];
         gl_reduce_rot_out(gate_part, gate_svh, split, kWideM, kQDim, m, col, gt);
         const float4 su = gl_load_h4(o_suh + col);
-        v[g][0] = o.x * il / (1.0f + expf(-gt[0])) * su.x;
-        v[g][1] = o.y * il / (1.0f + expf(-gt[1])) * su.y;
-        v[g][2] = o.z * il / (1.0f + expf(-gt[2])) * su.z;
-        v[g][3] = o.w * il / (1.0f + expf(-gt[3])) * su.w;
+        const float x0 = o.x * il / (1.0f + expf(-gt[0]));
+        const float x1 = o.y * il / (1.0f + expf(-gt[1]));
+        const float x2 = o.z * il / (1.0f + expf(-gt[2]));
+        const float x3 = o.w * il / (1.0f + expf(-gt[3]));
+        if (tl_x) *reinterpret_cast<float4*>(tl_x + (size_t)m * kQDim + col) = make_float4(x0, x1, x2, x3);
+        v[g][0] = x0 * su.x;
+        v[g][1] = x1 * su.y;
+        v[g][2] = x2 * su.z;
+        v[g][3] = x3 * su.w;
         ember::exl3::warp_hadamard_128(v[g]);
         mx = fmaxf(mx, gl_amax4(v[g]));
     }
