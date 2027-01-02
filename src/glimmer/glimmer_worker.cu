@@ -13,6 +13,7 @@
 
 #include "glimmer_loader.hpp"
 #include "glimmer_kernels.cuh"
+#include "glimmer_thinkingless.cuh"
 #include "glimmer_kv.cuh"
 #include "glimmer_dflash2.cuh"
 #include "glimmer_lmq.cuh"
@@ -186,6 +187,12 @@ struct GlimmerRunner {
     int        abl_dir_cap = 0;
     bool       use_abl     = false;
     float     *d_probe_h   = nullptr; // lazy [kAblSlots, kH] for PROBE_ACT
+
+    // Optional rank-1 Thinkingless LoRA (EMBER_THINKINGLESS=<dir|adapter_model.safetensors>)
+    ThinkinglessAdapter tl;
+    float     *d_tl_in     = nullptr; // [kWideM, kH]
+    float     *d_tl_x      = nullptr; // [kWideM, kQDim]
+    float     *d_tl_z      = nullptr; // [kWideM]
 
     int sm_count = 70;
 
@@ -584,6 +591,23 @@ struct GlimmerRunner {
             }
         }
 
+        // Optional rank-1 Thinkingless LoRA (EMBER_THINKINGLESS=<dir|adapter_model.safetensors>)
+        if (const char* tlp = std::getenv("EMBER_THINKINGLESS")) {
+            if (tlp[0] != '\0' && std::strcmp(tlp, "0") != 0) {
+                float tl_scale = 1.0f;
+                if (const char* sc = std::getenv("EMBER_THINKINGLESS_SCALE")) {
+                    if (sc[0] != '\0') tl_scale = (float)std::atof(sc);
+                }
+                if (!tl.load(tlp, tl_scale)) return false;
+                if (!dev_alloc(d_tl_in, (size_t)kWideM * kH) ||
+                    !dev_alloc(d_tl_x,  (size_t)kWideM * kQDim) ||
+                    !dev_alloc(d_tl_z,  (size_t)kWideM)) {
+                    std::fprintf(stderr, "[GLIMMER-TL] Scratch allocation failed\n");
+                    return false;
+                }
+            }
+        }
+
         // The KV cache comes last and takes what is left
         if (!kv.init(max_seq, kVramReserve)) {
             std::fprintf(stderr, "[GLIMMER] KV allocation failed\n");
@@ -670,7 +694,8 @@ struct GlimmerRunner {
     // input rotation for the listed projections.
     template <int M, int N_ROT>
     void step_residual(const Exl3Linear* sub, const uint16_t* post_w, int tap_slot,
-                       const uint16_t* pre_w, bool centered, const Exl3Linear* const (&next)[N_ROT], int abl_slot = 0) {
+                       const uint16_t* pre_w, bool centered, const Exl3Linear* const (&next)[N_ROT], int abl_slot = 0,
+                       const float* tl_o_B = nullptr, float* tl_save_in = nullptr) {
         GlResidualStep a;
         a.h        = d_h_m;
         a.rows     = M;
@@ -679,6 +704,8 @@ struct GlimmerRunner {
         a.pre_w    = pre_w;
         a.pre_bias = centered ? 1.0f : 0.0f;
         if (use_abl) { a.abl_dir = d_abl_dirs; a.abl_cfg = d_abl_cfg; a.abl_votes = d_abl_votes; a.abl_slot = abl_slot; }
+        if (tl_o_B) { a.tl_o_B = tl_o_B; a.tl_z = d_tl_z; }
+        a.tl_save_in = tl_save_in;
         for (int i = 0; i < N_ROT; ++i) { a.suh[i] = next[i]->suh; a.rot[i] = xrot_slot<M>(i); }
         if (sub) {
             a.part = d_part; a.svh = sub->svh; a.post_w = post_w; a.split = split_sub();
@@ -768,12 +795,13 @@ struct GlimmerRunner {
 
     // Attention merge * sigmoid(gate) -> o_proj partials
     template <int M>
-    void step_gate_rot(const LayerPtrs& ly) {
+    void step_gate_rot(const LayerPtrs& ly, float* tl_x = nullptr, const float* tl_gate_B = nullptr) {
         const int sp = split_attn();
         const int asp = range == kNear ? kAttnSplits : (ly.is_full ? kTcSplits : kSwaTcSplits);
         gl_attn_merge_gate_rot_kernel<<<dim3(kHeads, M), 32, 0, stream>>>(
             d_part_o, d_part_ml, d_part + (size_t)sp * M * (kQDim + 2 * kKvDim),
-            ly.attn_gate.svh, ly.o.suh, d_xrot_h, asp, asp, sp, M);
+            ly.attn_gate.svh, ly.o.suh, d_xrot_h, asp, asp, sp, M,
+            tl_x, tl_gate_B, tl_gate_B ? d_tl_z : nullptr);
     }
 
     template <int M>
@@ -810,16 +838,22 @@ struct GlimmerRunner {
         const uint16_t* prev_norm = nullptr;
         for (int l = 0; l < kLayers; ++l) {
             const LayerPtrs& ly = L[l];
+            const bool tl_g = tl.enabled && tl.d_gate_A[l] != nullptr;
+            const bool tl_o = tl.enabled && tl.d_o_A[l] != nullptr;
             step_residual<M, 4>(prev, prev_norm, DO_TAPS ? tap_slot_of(l) : -1, ly.in_norm, true,
-                                {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l);
+                                {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l,
+                                nullptr, tl_g ? d_tl_in : nullptr);
             step_qkvg<M>(ly);
             wait_stage(ly);
             step_prep<M>(ly);
             step_attn<M>(ly);
             if (ly.is_full) stage_layer(ly.full_i + 1);
-            step_gate_rot<M>(ly);
+            if (tl_g) gl_tl_dot_kernel<<<M, 256, 0, stream>>>(d_tl_in, tl.d_gate_A[l], tl.scale, d_tl_z, kH, nullptr);
+            step_gate_rot<M>(ly, tl_o ? d_tl_x : nullptr, tl_g ? tl.d_gate_B[l] : nullptr);
             step_sub<M>(ly.o, kQDim);
-            step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1);
+            if (tl_o) gl_tl_dot_kernel<<<M, 256, 0, stream>>>(d_tl_x, tl.d_o_A[l], tl.scale, d_tl_z, kQDim, nullptr);
+            step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1,
+                                tl_o ? tl.d_o_B[l] : nullptr, nullptr);
             step_gate_up<M>(ly);
             step_swiglu<M>(ly);
             step_sub<M>(ly.mlp_down, kI);
@@ -849,10 +883,13 @@ struct GlimmerRunner {
     float*  wide_xs(int i) const { return d_xs_wide + (size_t)i * kXs13 * kWideM; }
 
     template <int N_ROT>
-    void wide_residual(const Exl3Linear* sub, int split, const uint16_t* post_w, const uint16_t* pre_w, const Exl3Linear* const (&next)[N_ROT], int abl_slot = 0) {
+    void wide_residual(const Exl3Linear* sub, int split, const uint16_t* post_w, const uint16_t* pre_w, const Exl3Linear* const (&next)[N_ROT], int abl_slot = 0,
+                       const float* tl_o_B = nullptr, float* tl_save_in = nullptr) {
         GlResidualStep a;
         a.h = d_h_m; a.rows = kWideM; a.pre_w = pre_w; a.valid_rows = d_valid;
         if (use_abl) { a.abl_dir = d_abl_dirs; a.abl_cfg = d_abl_cfg; a.abl_votes = d_abl_votes; a.abl_slot = abl_slot; }
+        if (tl_o_B) { a.tl_o_B = tl_o_B; a.tl_z = d_tl_z; }
+        a.tl_save_in = tl_save_in;
         for (int i = 0; i < N_ROT; ++i) {
             a.suh[i] = next[i]->suh;
             a.xq[i]  = (N_ROT == 4) ? wide_x4(i) : d_xq_wide + (size_t)i * kWideM * kH;
@@ -885,11 +922,11 @@ struct GlimmerRunner {
         float* po = ovw(kOvQkv);
         launch_attn_tc(ly, ovw(kOvQ), po, po + (size_t)kWideM * kHeads * kWideSplits * kHeadDim, kWideM, kWideSplits, d_valid);
     }
-    void wide_gate_rot(const LayerPtrs& ly) {
+    void wide_gate_rot(const LayerPtrs& ly, float* tl_x = nullptr) {
         const float* po = ovw(kOvQkv);
         gl_attn_merge_gate_rot_q8_kernel<<<kWideM, 256, 0, stream>>>(
             po, po + (size_t)kWideM * kHeads * kWideSplits * kHeadDim, ovw(kOvGate), ly.attn_gate.svh, ly.o.suh,
-            d_xq_wide, d_xs_wide, kWideSplits, 1, d_valid);
+            d_xq_wide, d_xs_wide, kWideSplits, 1, d_valid, tl_x);
     }
     void wide_o(const LayerPtrs& ly) {
         GlWideBatch<> b;
@@ -937,9 +974,12 @@ struct GlimmerRunner {
             if (l == kLayers - 1) break; // only the last layer's K/V are needed
             wide_attn(ly);
             if (ly.is_full) stage_layer(ly.full_i + 1);
-            wide_gate_rot(ly);
+            const bool tl_o = tl.enabled && tl.d_o_A[l] != nullptr;
+            wide_gate_rot(ly, tl_o ? d_tl_x : nullptr);
             wide_o(ly);
-            wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1);
+            if (tl_o) gl_tl_dot_kernel<<<kWideM, 256, 0, stream>>>(d_tl_x, tl.d_o_A[l], tl.scale, d_tl_z, kQDim, d_valid);
+            wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1,
+                             tl_o ? tl.d_o_B[l] : nullptr, nullptr);
             wide_gate_up(ly);
             wide_swiglu(ly);
             wide_down(ly);
@@ -1178,16 +1218,22 @@ struct GlimmerRunner {
         const uint16_t* prev_norm = nullptr;
         for (int l = 0; l < kLayers; ++l) {
             const LayerPtrs& ly = L[l];
-            step_residual<1, 4>(prev, prev_norm, -1, ly.in_norm, true, {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l);
+            const bool tl_g = tl.enabled && tl.d_gate_A[l] != nullptr;
+            const bool tl_o = tl.enabled && tl.d_o_A[l] != nullptr;
+            step_residual<1, 4>(prev, prev_norm, -1, ly.in_norm, true, {&ly.q, &ly.k, &ly.v, &ly.attn_gate}, 2 * l,
+                                nullptr, tl_g ? d_tl_in : nullptr);
             cudaMemcpyAsync(d_probe_h + (size_t)(2 * l) * kH, d_h_m, kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
             step_qkvg<1>(ly);
             wait_stage(ly);
             step_prep<1>(ly);
             step_attn<1>(ly);
             if (ly.is_full) stage_layer(ly.full_i + 1);
-            step_gate_rot<1>(ly);
+            if (tl_g) gl_tl_dot_kernel<<<1, 256, 0, stream>>>(d_tl_in, tl.d_gate_A[l], tl.scale, d_tl_z, kH, nullptr);
+            step_gate_rot<1>(ly, tl_o ? d_tl_x : nullptr, tl_g ? tl.d_gate_B[l] : nullptr);
             step_sub<1>(ly.o, kQDim);
-            step_residual<1, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1);
+            if (tl_o) gl_tl_dot_kernel<<<1, 256, 0, stream>>>(d_tl_x, tl.d_o_A[l], tl.scale, d_tl_z, kQDim, nullptr);
+            step_residual<1, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up}, 2 * l + 1,
+                                tl_o ? tl.d_o_B[l] : nullptr, nullptr);
             cudaMemcpyAsync(d_probe_h + (size_t)(2 * l + 1) * kH, d_h_m, kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
             step_gate_up<1>(ly);
             step_swiglu<1>(ly);
